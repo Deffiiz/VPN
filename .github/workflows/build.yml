@@ -1097,12 +1097,33 @@ jobs:
 
               override fun usePlatformDefaultInterfaceMonitor(): Boolean = true
 
+              /** Сеть, которая является VPN (наш же tun). Её нельзя считать физической. */
+              private fun isVpn(network: Network): Boolean {
+                  val caps = cm.getNetworkCapabilities(network) ?: return true
+                  return caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+              }
+
+              /** Ищем реальную (не VPN) сеть с интернетом: Wi-Fi, LTE или Ethernet. */
+              private fun pickPhysical(): Network? {
+                  val active = cm.activeNetwork
+                  if (active != null && !isVpn(active)) return active
+                  return cm.allNetworks.firstOrNull { n ->
+                      !isVpn(n) && cm.getNetworkCapabilities(n)
+                          ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+                  }
+              }
+
               override fun startDefaultInterfaceMonitor(listener: InterfaceUpdateListener?) {
                   ifaceListener = listener
                   val cb = object : ConnectivityManager.NetworkCallback() {
-                      override fun onAvailable(network: Network) { reportDefault(network) }
-                      override fun onLost(network: Network) { reportDefault(cm.activeNetwork?.takeIf { it != network }) }
-                      override fun onLinkPropertiesChanged(network: Network, lp: LinkProperties) { reportDefault(network) }
+                      override fun onAvailable(network: Network) { reportDefault(pickPhysical()) }
+                      override fun onLost(network: Network) { reportDefault(pickPhysical()) }
+                      override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                          reportDefault(pickPhysical())
+                      }
+                      override fun onLinkPropertiesChanged(network: Network, lp: LinkProperties) {
+                          reportDefault(pickPhysical())
+                      }
                   }
                   monitorCallback = cb
                   val req = NetworkRequest.Builder()
@@ -1110,6 +1131,7 @@ jobs:
                       .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
                       .build()
                   cm.requestNetwork(req, cb)
+                  reportDefault(pickPhysical())
               }
 
               override fun closeDefaultInterfaceMonitor(listener: InterfaceUpdateListener?) {

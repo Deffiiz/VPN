@@ -187,7 +187,7 @@ jobs:
                   val c = URL(url).openConnection() as HttpURLConnection
                   c.connectTimeout = 15000
                   c.readTimeout = 15000
-                  c.setRequestProperty("User-Agent", "SimpleVpn/1.0")
+                  c.setRequestProperty("User-Agent", "sing-box")
                   return c.inputStream.bufferedReader().use { it.readText() }
               }
 

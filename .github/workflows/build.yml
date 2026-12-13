@@ -14,6 +14,9 @@ jobs:
 
       - name: Write project files
         run: |
+          [ -f zuno_icon.png ] || { echo 'Загрузите zuno_icon.png в корень репозитория'; exit 1; }
+          mkdir -p 'app/src/main/res/mipmap-xxxhdpi'
+          cp zuno_icon.png app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
           mkdir -p '.'
           cat > 'settings.gradle.kts' <<'SRC_EOF'
           pluginManagement {
@@ -122,11 +125,12 @@ jobs:
               <uses-permission android:name="android.permission.INTERNET" />
               <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
               <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
+              <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
 
               <application
                   android:allowBackup="false"
-                  android:label="Simple VPN"
-                  android:icon="@android:drawable/ic_lock_lock"
+                  android:label="Zuno"
+                  android:icon="@mipmap/ic_launcher"
                   android:usesCleartextTraffic="true"
                   android:theme="@android:style/Theme.Material.NoActionBar">
 
@@ -305,28 +309,70 @@ jobs:
                   }
               }.getOrNull()
 
-              /** Возвращает JSON-конфиг sing-box или null, если ни одного рабочего ключа не разобрано. */
-              fun build(links: List<String>): String? {
+              class Server(val link: String, val name: String, val type: String, val host: String, val port: Int)
+
+              val DNS_NAMES = listOf("Cloudflare", "Google", "AdGuard")
+              val DNS_URLS = listOf(
+                  "https://1.1.1.1/dns-query",
+                  "https://8.8.8.8/dns-query",
+                  "https://94.140.14.14/dns-query"
+              )
+
+              private fun linkName(link: String): String? = runCatching {
+                  if (link.startsWith("vmess://")) {
+                      val ps = JSONObject(String(b64(link.removePrefix("vmess://").substringBefore("#")))).optString("ps")
+                      if (ps.isEmpty()) null else ps
+                  } else {
+                      val frag = URLDecoder.decode(link.substringAfter('#', ""), "UTF-8")
+                      if (frag.isEmpty()) null else frag
+                  }
+              }.getOrNull()
+
+              /** Разбирает ссылки в список серверов для отображения (имя, протокол, адрес). */
+              fun parseServers(links: List<String>): List<Server> = links.distinct().mapNotNull { l ->
+                  val o = toOutbound(l, "x") ?: return@mapNotNull null
+                  val host = o.optString("server")
+                  val port = o.optInt("server_port")
+                  Server(l, linkName(l) ?: "$host:$port", o.optString("type"), host, port)
+              }
+
+              /**
+               * Возвращает JSON-конфиг sing-box или null, если ни один ключ не разобран.
+               * selected == null: автовыбор самого быстрого (urltest), иначе только выбранный сервер.
+               */
+              fun build(
+                  links: List<String>,
+                  selected: String? = null,
+                  dnsUrl: String = DNS_URLS[0],
+                  bypassLan: Boolean = true
+              ): String? {
+                  val pool = if (selected != null) listOf(selected) else links.distinct().take(50)
                   val outbounds = JSONArray()
                   val tags = JSONArray()
-                  links.forEachIndexed { i, l ->
+                  pool.forEachIndexed { i, l ->
                       val tag = "server-$i"
                       toOutbound(l, tag)?.let { outbounds.put(it); tags.put(tag) }
                   }
                   if (tags.length() == 0) return null
 
-                  // urltest сам выбирает самый быстрый из живых серверов
-                  outbounds.put(JSONObject().put("type", "urltest").put("tag", "auto")
-                      .put("outbounds", tags)
-                      .put("url", "https://www.gstatic.com/generate_204")
-                      .put("interval", "3m"))
+                  val finalTag = if (selected != null) "server-0" else "auto"
+                  if (selected == null) {
+                      outbounds.put(JSONObject().put("type", "urltest").put("tag", "auto")
+                          .put("outbounds", tags)
+                          .put("url", "https://www.gstatic.com/generate_204")
+                          .put("interval", "3m"))
+                  }
                   outbounds.put(JSONObject().put("type", "direct").put("tag", "direct"))
                   outbounds.put(JSONObject().put("type", "dns").put("tag", "dns-out"))
+
+                  val rules = JSONArray()
+                      .put(JSONObject().put("protocol", "dns").put("outbound", "dns-out"))
+                  if (bypassLan) rules.put(JSONObject().put("ip_is_private", true).put("outbound", "direct"))
 
                   val cfg = JSONObject()
                       .put("log", JSONObject().put("level", "warn"))
                       .put("dns", JSONObject().put("servers", JSONArray()
-                          .put(JSONObject().put("tag", "remote").put("address", "https://1.1.1.1/dns-query").put("detour", "auto"))
+                          .put(JSONObject().put("tag", "remote").put("address", dnsUrl).put("detour", finalTag))
                           .put(JSONObject().put("tag", "local").put("address", "local").put("detour", "direct")))
                           .put("rules", JSONArray().put(JSONObject().put("outbound", "any").put("server", "local")))
                           .put("final", "remote"))
@@ -340,8 +386,8 @@ jobs:
                       .put("outbounds", outbounds)
                       .put("route", JSONObject()
                           .put("auto_detect_interface", true)
-                          .put("rules", JSONArray().put(JSONObject().put("protocol", "dns").put("outbound", "dns-out")))
-                          .put("final", "auto"))
+                          .put("rules", rules)
+                          .put("final", finalTag))
                   return cfg.toString()
               }
           }
@@ -351,50 +397,120 @@ jobs:
           package com.example.simplevpn
 
           import android.app.Activity
+          import android.app.AlertDialog
           import android.content.ClipboardManager
           import android.content.Intent
+          import android.content.res.ColorStateList
           import android.graphics.Color
           import android.graphics.Typeface
           import android.graphics.drawable.GradientDrawable
+          import android.net.TrafficStats
           import android.net.VpnService
           import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.os.Process
+          import android.os.SystemClock
           import android.text.InputType
+          import android.text.TextUtils
           import android.view.Gravity
+          import android.view.View
           import android.widget.EditText
           import android.widget.FrameLayout
+          import android.widget.ImageView
           import android.widget.LinearLayout
           import android.widget.ScrollView
+          import android.widget.Switch
           import android.widget.TextView
+          import android.widget.Toast
           import java.io.File
+          import java.net.InetSocketAddress
+          import java.net.Socket
+          import java.util.concurrent.Executors
+          import java.util.concurrent.atomic.AtomicInteger
 
           class MainActivity : Activity() {
+
+              // ---- палитра (по иконке) ----
+              private val bg = Color.parseColor("#0B0814")
+              private val card = Color.parseColor("#161026")
+              private val cardAlt = Color.parseColor("#1F1636")
+              private val accent = Color.parseColor("#8B5CF6")
+              private val accentLight = Color.parseColor("#C4B5FD")
+              private val offColor = Color.parseColor("#231B3A")
+              private val busyColor = Color.parseColor("#5B4B9A")
+              private val textMain = Color.parseColor("#F3EEFF")
+              private val textDim = Color.parseColor("#9A8FB8")
+              private val red = Color.parseColor("#F87171")
+              private val amber = Color.parseColor("#FBBF24")
+
+              private val prefs by lazy { getSharedPreferences("vpn", MODE_PRIVATE) }
+              private val handler = Handler(Looper.getMainLooper())
 
               private lateinit var input: EditText
               private lateinit var core: TextView
               private lateinit var ring: FrameLayout
               private lateinit var status: TextView
-              private val prefs by lazy { getSharedPreferences("vpn", MODE_PRIVATE) }
+              private lateinit var statsRow: LinearLayout
+              private lateinit var downView: TextView
+              private lateinit var upView: TextView
+              private lateinit var timeView: TextView
+              private lateinit var serverList: LinearLayout
+              private lateinit var emptyHint: TextView
+              private lateinit var appsSub: TextView
+              private lateinit var dnsSub: TextView
 
-              private val bg = Color.parseColor("#0E1217")
-              private val card = Color.parseColor("#171E27")
-              private val off = Color.parseColor("#2B3542")
-              private val green = Color.parseColor("#22C55E")
-              private val amber = Color.parseColor("#F59E0B")
-              private val red = Color.parseColor("#F87171")
-              private val textMain = Color.parseColor("#E8EDF3")
-              private val textDim = Color.parseColor("#8A97A8")
+              private var servers: List<ConfigBuilder.Server> = emptyList()
+              private val pings = HashMap<String, Int>()
+              private val pingViews = HashMap<String, TextView>()
 
+              private var connectedAt = 0L
+              private var lastRx = 0L
+              private var lastTx = 0L
+
+              // ---- помощники ----
               private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
-              private fun shape(color: Int, radius: Int = 0, oval: Boolean = false, stroke: Int = 0) =
+              private fun rounded(color: Int, radius: Int, strokeColor: Int = 0, strokeDp: Int = 0) =
                   GradientDrawable().apply {
-                      if (oval) shape = GradientDrawable.OVAL else cornerRadius = dp(radius).toFloat()
-                      if (stroke > 0) { setColor(Color.TRANSPARENT); setStroke(dp(stroke), color) } else setColor(color)
+                      cornerRadius = dp(radius).toFloat()
+                      setColor(color)
+                      if (strokeDp > 0) setStroke(dp(strokeDp), strokeColor)
                   }
 
-              private fun params(w: Int, h: Int, top: Int = 0, bottom: Int = 0) =
-                  LinearLayout.LayoutParams(w, h).apply { setMargins(0, dp(top), 0, dp(bottom)) }
+              private fun lp(w: Int, h: Int, l: Int = 0, t: Int = 0, r: Int = 0, b: Int = 0) =
+                  LinearLayout.LayoutParams(w, h).apply { setMargins(dp(l), dp(t), dp(r), dp(b)) }
 
+              private fun label(text: String, size: Float, color: Int, bold: Boolean = false) =
+                  TextView(this).apply {
+                      this.text = text
+                      textSize = size
+                      setTextColor(color)
+                      if (bold) typeface = Typeface.DEFAULT_BOLD
+                  }
+
+              private fun cardView() = LinearLayout(this).apply {
+                  orientation = LinearLayout.VERTICAL
+                  background = rounded(card, 18)
+                  setPadding(dp(16), dp(14), dp(16), dp(14))
+              }
+
+              private fun action(text: String, onClick: () -> Unit) = TextView(this).apply {
+                  this.text = text
+                  textSize = 12.5f
+                  typeface = Typeface.DEFAULT_BOLD
+                  setTextColor(accentLight)
+                  setPadding(dp(10), dp(6), dp(4), dp(6))
+                  setOnClickListener { onClick() }
+              }
+
+              private fun fmt(b: Long): String = when {
+                  b < 1024 -> "$b Б"
+                  b < 1024 * 1024 -> String.format("%.1f КБ", b / 1024.0)
+                  else -> String.format("%.1f МБ", b / 1048576.0)
+              }
+
+              // ---- UI ----
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
                   window.statusBarColor = bg
@@ -402,19 +518,21 @@ jobs:
 
                   val root = LinearLayout(this).apply {
                       orientation = LinearLayout.VERTICAL
-                      gravity = Gravity.CENTER_HORIZONTAL
-                      setPadding(dp(20), dp(40), dp(20), dp(24))
+                      setPadding(dp(18), dp(36), dp(18), dp(24))
                   }
 
-                  root.addView(TextView(this).apply {
-                      text = "Simple VPN"
-                      textSize = 24f
-                      typeface = Typeface.DEFAULT_BOLD
-                      setTextColor(textMain)
-                      gravity = Gravity.CENTER
-                  }, params(-1, -2))
+                  // шапка: логотип + название
+                  val header = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                  }
+                  header.addView(ImageView(this).apply {
+                      setImageResource(R.mipmap.ic_launcher)
+                  }, lp(dp(42), dp(42), r = 12))
+                  header.addView(label("Zuno", 24f, textMain, true))
+                  root.addView(header, lp(-1, -2))
 
-                  // Кнопка подключения: внешнее кольцо + внутренний круг
+                  // кнопка подключения
                   ring = FrameLayout(this)
                   core = TextView(this).apply {
                       textSize = 15f
@@ -425,43 +543,59 @@ jobs:
                       setOnClickListener { onButton() }
                   }
                   ring.addView(core, FrameLayout.LayoutParams(dp(170), dp(170), Gravity.CENTER))
-                  root.addView(ring, params(dp(220), dp(220), top = 36, bottom = 12))
+                  val ringHolder = LinearLayout(this).apply { gravity = Gravity.CENTER }
+                  ringHolder.addView(ring, LinearLayout.LayoutParams(dp(220), dp(220)))
+                  root.addView(ringHolder, lp(-1, -2, t = 20, b = 8))
 
-                  status = TextView(this).apply {
-                      textSize = 15f
-                      gravity = Gravity.CENTER
+                  status = TextView(this).apply { textSize = 15f; gravity = Gravity.CENTER }
+                  root.addView(status, lp(-1, -2, b = 12))
+
+                  // скорость и время
+                  statsRow = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      background = rounded(card, 14)
+                      setPadding(dp(8), dp(12), dp(8), dp(12))
+                      visibility = View.GONE
                   }
-                  root.addView(status, params(-1, -2, bottom = 32))
+                  downView = label("↓ —", 13.5f, textMain, true).apply { gravity = Gravity.CENTER }
+                  upView = label("↑ —", 13.5f, textMain, true).apply { gravity = Gravity.CENTER }
+                  timeView = label("00:00:00", 13.5f, accentLight, true).apply { gravity = Gravity.CENTER }
+                  statsRow.addView(downView, LinearLayout.LayoutParams(0, -2, 1f))
+                  statsRow.addView(upView, LinearLayout.LayoutParams(0, -2, 1f))
+                  statsRow.addView(timeView, LinearLayout.LayoutParams(0, -2, 1f))
+                  root.addView(statsRow, lp(-1, -2, b = 14))
 
-                  // Карточка с ключами
-                  val box = LinearLayout(this).apply {
-                      orientation = LinearLayout.VERTICAL
-                      background = shape(card, 16)
-                      setPadding(dp(16), dp(14), dp(16), dp(14))
+                  // серверы
+                  val serversCard = cardView()
+                  val sHead = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
                   }
-                  val head = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-                  head.addView(TextView(this).apply {
-                      text = "Ключи и подписки"
-                      textSize = 14f
-                      typeface = Typeface.DEFAULT_BOLD
-                      setTextColor(textMain)
-                  }, LinearLayout.LayoutParams(0, -2, 1f))
-                  head.addView(TextView(this).apply {
-                      text = "ВСТАВИТЬ"
-                      textSize = 13f
-                      typeface = Typeface.DEFAULT_BOLD
-                      setTextColor(green)
-                      setPadding(dp(8), dp(4), dp(8), dp(4))
-                      setOnClickListener { pasteFromClipboard() }
-                  })
-                  box.addView(head, params(-1, -2, bottom = 8))
+                  sHead.addView(label("Серверы", 15f, textMain, true), LinearLayout.LayoutParams(0, -2, 1f))
+                  sHead.addView(action("ПИНГ") { pingAll() })
+                  sHead.addView(action("ОБНОВИТЬ") { refreshServers() })
+                  serversCard.addView(sHead, lp(-1, -2, b = 8))
+                  serverList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  serversCard.addView(serverList, lp(-1, -2))
+                  emptyHint = label("Вставьте подписку или ключи ниже и нажмите «Обновить»", 13f, textDim)
+                  serversCard.addView(emptyHint, lp(-1, -2))
+                  root.addView(serversCard, lp(-1, -2, b = 14))
 
+                  // ключи и подписки
+                  val keysCard = cardView()
+                  val kHead = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                  }
+                  kHead.addView(label("Ключи и подписки", 15f, textMain, true), LinearLayout.LayoutParams(0, -2, 1f))
+                  kHead.addView(action("ВСТАВИТЬ") { pasteFromClipboard() })
+                  keysCard.addView(kHead, lp(-1, -2, b = 6))
                   input = EditText(this).apply {
                       background = null
                       inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or
                           InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-                      minLines = 5
-                      maxLines = 8
+                      minLines = 4
+                      maxLines = 7
                       gravity = Gravity.TOP or Gravity.START
                       typeface = Typeface.MONOSPACE
                       textSize = 12.5f
@@ -470,25 +604,55 @@ jobs:
                       hint = "vless://…\nvmess://…\nhttps://example.com/sub"
                       setText(prefs.getString("input", ""))
                   }
-                  box.addView(input, params(-1, -2))
-                  root.addView(box, params(-1, -2))
+                  keysCard.addView(input, lp(-1, -2))
+                  root.addView(keysCard, lp(-1, -2, b = 14))
 
-                  root.addView(TextView(this).apply {
-                      text = "vless · vmess · trojan · shadowsocks · подписки\nСамый быстрый сервер выбирается автоматически"
-                      textSize = 12f
+                  // настройки
+                  val setCard = cardView()
+                  setCard.addView(label("Настройки", 15f, textMain, true), lp(-1, -2, b = 4))
+
+                  appsSub = label("", 12.5f, textDim)
+                  setCard.addView(row("Приложения вне VPN", appsSub, null) { pickApps() })
+
+                  val lanSub = label("Принтеры, роутер, умный дом идут напрямую", 12.5f, textDim)
+                  val states = arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf())
+                  val sw = Switch(this).apply {
+                      isChecked = prefs.getBoolean("bypass_lan", true)
+                      thumbTintList = ColorStateList(states, intArrayOf(accentLight, Color.parseColor("#6B6283")))
+                      trackTintList = ColorStateList(states, intArrayOf(Color.parseColor("#5B3FB5"), Color.parseColor("#2A2342")))
+                      setOnCheckedChangeListener { _, v -> prefs.edit().putBoolean("bypass_lan", v).apply() }
+                  }
+                  setCard.addView(row("Не проксировать локальную сеть", lanSub, sw, null))
+
+                  dnsSub = label("", 12.5f, textDim)
+                  setCard.addView(row("DNS", dnsSub, null) { pickDns() })
+                  root.addView(setCard, lp(-1, -2, b = 14))
+
+                  root.addView(label("Zuno · ядро sing-box\nvless · vmess · trojan · shadowsocks", 12f, textDim).apply {
                       gravity = Gravity.CENTER
-                      setTextColor(textDim)
-                  }, params(-1, -2, top = 14))
+                  }, lp(-1, -2, t = 4))
 
-                  val scroll = ScrollView(this).apply {
+                  setContentView(ScrollView(this).apply {
                       setBackgroundColor(bg)
                       isFillViewport = true
                       addView(root)
-                  }
-                  setContentView(scroll)
+                  })
 
+                  servers = ConfigBuilder.parseServers(cachedLinks())
+                  renderServers()
+                  refreshSettings()
                   VpnState.listener = { runOnUiThread { render() } }
                   render()
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  handler.post(ticker)
+              }
+
+              override fun onPause() {
+                  handler.removeCallbacks(ticker)
+                  super.onPause()
               }
 
               override fun onDestroy() {
@@ -496,14 +660,42 @@ jobs:
                   super.onDestroy()
               }
 
-              private fun render(busy: String? = null) {
-                  val color = when {
-                      busy != null -> amber
-                      VpnState.running -> green
-                      else -> off
+              private fun row(title: String, sub: TextView, trailing: View?, onClick: (() -> Unit)?): LinearLayout {
+                  val r = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                      setPadding(0, dp(10), 0, dp(10))
                   }
-                  core.background = shape(color, oval = true)
-                  ring.background = shape((color and 0x00FFFFFF) or 0x55000000, oval = true, stroke = 3)
+                  val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  col.addView(label(title, 14.5f, textMain))
+                  col.addView(sub)
+                  r.addView(col, LinearLayout.LayoutParams(0, -2, 1f))
+                  if (trailing != null) r.addView(trailing)
+                  if (onClick != null) r.setOnClickListener { onClick() }
+                  return r
+              }
+
+              // ---- состояние кнопки ----
+              private fun render(busy: String? = null) {
+                  val running = VpnState.running && busy == null
+                  val fill: GradientDrawable = if (running) {
+                      GradientDrawable(
+                          GradientDrawable.Orientation.TL_BR,
+                          intArrayOf(Color.parseColor("#A78BFA"), Color.parseColor("#6D28D9"))
+                      ).apply { shape = GradientDrawable.OVAL }
+                  } else {
+                      GradientDrawable().apply {
+                          shape = GradientDrawable.OVAL
+                          setColor(if (busy != null) busyColor else offColor)
+                      }
+                  }
+                  core.background = fill
+                  val ringBase = if (running) accent else if (busy != null) busyColor else offColor
+                  ring.background = GradientDrawable().apply {
+                      shape = GradientDrawable.OVAL
+                      setColor(Color.TRANSPARENT)
+                      setStroke(dp(3), (ringBase and 0x00FFFFFF) or 0x66000000)
+                  }
                   core.text = when {
                       busy != null -> "…"
                       VpnState.running -> "ОТКЛЮЧИТЬ"
@@ -513,11 +705,212 @@ jobs:
 
                   val err = VpnState.error
                   when {
-                      busy != null -> { status.text = busy; status.setTextColor(amber) }
+                      busy != null -> { status.text = busy; status.setTextColor(accentLight) }
                       err != null -> { status.text = "Ошибка: $err"; status.setTextColor(red) }
-                      VpnState.running -> { status.text = "Подключено"; status.setTextColor(green) }
+                      VpnState.running -> { status.text = "Подключено"; status.setTextColor(accentLight) }
                       else -> { status.text = "Не подключено"; status.setTextColor(textDim) }
                   }
+                  statsRow.visibility = if (running) View.VISIBLE else View.GONE
+                  if (!VpnState.running) connectedAt = 0L
+              }
+
+              // ---- скорость и время ----
+              private val ticker = object : Runnable {
+                  override fun run() {
+                      tick()
+                      handler.postDelayed(this, 1000)
+                  }
+              }
+
+              private fun tick() {
+                  if (!VpnState.running) { connectedAt = 0L; return }
+                  val uid = Process.myUid()
+                  val rx = TrafficStats.getUidRxBytes(uid)
+                  val tx = TrafficStats.getUidTxBytes(uid)
+                  if (connectedAt == 0L) {
+                      connectedAt = SystemClock.elapsedRealtime()
+                      lastRx = rx
+                      lastTx = tx
+                  }
+                  if (rx >= 0 && tx >= 0) {
+                      downView.text = "↓ " + fmt((rx - lastRx).coerceAtLeast(0)) + "/с"
+                      upView.text = "↑ " + fmt((tx - lastTx).coerceAtLeast(0)) + "/с"
+                      lastRx = rx
+                      lastTx = tx
+                  }
+                  val sec = (SystemClock.elapsedRealtime() - connectedAt) / 1000
+                  timeView.text = String.format("%02d:%02d:%02d", sec / 3600, sec % 3600 / 60, sec % 60)
+              }
+
+              // ---- серверы ----
+              private fun cachedLinks(): List<String> =
+                  (prefs.getString("links", "") ?: "").lines().map { it.trim() }.filter { it.isNotEmpty() }
+
+              private fun saveLinks(links: List<String>) {
+                  prefs.edit().putString("links", links.joinToString("\n")).apply()
+              }
+
+              private fun selectedLink(): String = prefs.getString("selected", "") ?: ""
+
+              private fun renderServers() {
+                  serverList.removeAllViews()
+                  pingViews.clear()
+                  emptyHint.visibility = if (servers.isEmpty()) View.VISIBLE else View.GONE
+                  if (servers.isEmpty()) return
+                  val sel = selectedLink()
+                  serverList.addView(serverRow("Авто", "самый быстрый из списка", null, sel.isEmpty()) { select("") })
+                  for (s in servers.take(60)) {
+                      serverList.addView(serverRow(s.name, s.type, s.link, sel == s.link) { select(s.link) })
+                  }
+                  if (servers.size > 60) {
+                      serverList.addView(label("и ещё ${servers.size - 60}…", 12f, textDim), lp(-1, -2, t = 4))
+                  }
+              }
+
+              private fun serverRow(
+                  name: String, sub: String, link: String?, selected: Boolean, onClick: () -> Unit
+              ): LinearLayout {
+                  val r = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                      background = if (selected) rounded(cardAlt, 12, accent, 2) else rounded(cardAlt, 12)
+                      setPadding(dp(12), dp(10), dp(12), dp(10))
+                      setOnClickListener { onClick() }
+                  }
+                  val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  col.addView(label(name, 14f, textMain, selected).apply {
+                      maxLines = 1
+                      ellipsize = TextUtils.TruncateAt.END
+                  })
+                  col.addView(label(sub, 11.5f, textDim))
+                  r.addView(col, LinearLayout.LayoutParams(0, -2, 1f))
+                  if (link != null) {
+                      val pv = label("", 12.5f, textDim, true)
+                      pings[link]?.let { setPingText(pv, it) }
+                      pingViews[link] = pv
+                      r.addView(pv)
+                  }
+                  r.layoutParams = lp(-1, -2, b = 6)
+                  return r
+              }
+
+              private fun setPingText(v: TextView, ms: Int) {
+                  when {
+                      ms < 0 -> { v.text = "—"; v.setTextColor(red) }
+                      ms < 300 -> { v.text = "$ms мс"; v.setTextColor(accentLight) }
+                      else -> { v.text = "$ms мс"; v.setTextColor(amber) }
+                  }
+              }
+
+              private fun select(link: String) {
+                  prefs.edit().putString("selected", link).apply()
+                  renderServers()
+                  if (VpnState.running) {
+                      Toast.makeText(this, "Применится при следующем подключении", Toast.LENGTH_SHORT).show()
+                  }
+              }
+
+              private fun tcpPing(host: String, port: Int): Int = try {
+                  val t = System.nanoTime()
+                  Socket().use { it.connect(InetSocketAddress(host, port), 3000) }
+                  ((System.nanoTime() - t) / 1_000_000).toInt()
+              } catch (e: Exception) {
+                  -1
+              }
+
+              private fun pingAll() {
+                  val list = servers.take(60)
+                  if (list.isEmpty()) return
+                  pings.clear()
+                  for (v in pingViews.values) { v.text = "…"; v.setTextColor(textDim) }
+                  val pool = Executors.newFixedThreadPool(12)
+                  val remaining = AtomicInteger(list.size)
+                  for (s in list) {
+                      pool.execute {
+                          val ms = tcpPing(s.host, s.port)
+                          runOnUiThread {
+                              pings[s.link] = ms
+                              pingViews[s.link]?.let { setPingText(it, ms) }
+                              if (remaining.decrementAndGet() == 0) {
+                                  servers = servers.sortedBy { sv ->
+                                      val p = pings[sv.link] ?: -1
+                                      if (p >= 0) p else Int.MAX_VALUE
+                                  }
+                                  renderServers()
+                              }
+                          }
+                      }
+                  }
+                  pool.shutdown()
+              }
+
+              private fun refreshServers() {
+                  val text = input.text.toString()
+                  prefs.edit().putString("input", text).apply()
+                  status.text = "Загружаю серверы…"
+                  status.setTextColor(accentLight)
+                  Thread {
+                      val links = ConfigBuilder.collectLinks(text)
+                      val parsed = ConfigBuilder.parseServers(links)
+                      runOnUiThread {
+                          if (parsed.isEmpty()) {
+                              Toast.makeText(this, "Не удалось получить ни одного сервера", Toast.LENGTH_LONG).show()
+                          } else {
+                              saveLinks(links)
+                              servers = parsed
+                              renderServers()
+                              pingAll()
+                          }
+                          render()
+                      }
+                  }.start()
+              }
+
+              // ---- настройки ----
+              private fun refreshSettings() {
+                  val n = (prefs.getStringSet("bypass_apps", emptySet()) ?: emptySet()).size
+                  appsSub.text = if (n == 0) "Все приложения идут через VPN" else "Напрямую: $n прил."
+                  dnsSub.text = ConfigBuilder.DNS_NAMES[prefs.getInt("dns", 0).coerceIn(0, ConfigBuilder.DNS_NAMES.size - 1)]
+              }
+
+              private fun pickDns() {
+                  AlertDialog.Builder(this, AlertDialog.THEME_DEVICE_DEFAULT_DARK)
+                      .setTitle("DNS")
+                      .setSingleChoiceItems(ConfigBuilder.DNS_NAMES.toTypedArray(), prefs.getInt("dns", 0)) { d, which ->
+                          prefs.edit().putInt("dns", which).apply()
+                          refreshSettings()
+                          d.dismiss()
+                      }
+                      .show()
+              }
+
+              private fun pickApps() {
+                  Thread {
+                      val pm = packageManager
+                      val apps = pm.getInstalledApplications(0)
+                          .filter { pm.getLaunchIntentForPackage(it.packageName) != null && it.packageName != packageName }
+                          .map { Pair(it.packageName, pm.getApplicationLabel(it).toString()) }
+                          .sortedBy { it.second.lowercase() }
+                      runOnUiThread {
+                          val chosen = (prefs.getStringSet("bypass_apps", emptySet()) ?: emptySet()).toMutableSet()
+                          val names = apps.map { it.second }.toTypedArray()
+                          val checked = apps.map { chosen.contains(it.first) }.toBooleanArray()
+                          AlertDialog.Builder(this, AlertDialog.THEME_DEVICE_DEFAULT_DARK)
+                              .setTitle("Приложения вне VPN")
+                              .setMultiChoiceItems(names, checked) { _, which, isChecked ->
+                                  if (isChecked) chosen.add(apps[which].first) else chosen.remove(apps[which].first)
+                              }
+                              .setPositiveButton("Сохранить") { _, _ ->
+                                  prefs.edit().putStringSet("bypass_apps", chosen).apply()
+                                  refreshSettings()
+                                  if (VpnState.running) {
+                                      Toast.makeText(this, "Применится при следующем подключении", Toast.LENGTH_SHORT).show()
+                                  }
+                              }
+                              .setNegativeButton("Отмена", null)
+                              .show()
+                      }
+                  }.start()
               }
 
               private fun pasteFromClipboard() {
@@ -530,6 +923,7 @@ jobs:
                   }
               }
 
+              // ---- подключение ----
               private fun onButton() {
                   if (VpnState.running) {
                       startService(Intent(this, SimpleVpnService::class.java).setAction(SimpleVpnService.ACTION_STOP))
@@ -539,13 +933,19 @@ jobs:
                   prefs.edit().putString("input", text).apply()
                   render("Загружаю и разбираю ключи…")
                   Thread {
-                      val links = ConfigBuilder.collectLinks(text)
-                      val config = ConfigBuilder.build(links)
+                      var links = ConfigBuilder.collectLinks(text)
+                      if (links.isEmpty()) links = cachedLinks() else saveLinks(links)
+                      val sel = selectedLink().takeIf { it.isNotEmpty() && links.contains(it) }
+                      val dns = ConfigBuilder.DNS_URLS[prefs.getInt("dns", 0).coerceIn(0, ConfigBuilder.DNS_URLS.size - 1)]
+                      val config = ConfigBuilder.build(links, sel, dns, prefs.getBoolean("bypass_lan", true))
+                      val parsed = ConfigBuilder.parseServers(links)
                       runOnUiThread {
                           if (config == null) {
                               VpnState.error = "не удалось разобрать ни одного ключа"
                               render()
                           } else {
+                              servers = parsed
+                              renderServers()
                               File(filesDir, "config.json").writeText(config)
                               VpnState.error = null
                               requestPermissionAndStart()
@@ -666,12 +1066,14 @@ jobs:
               // ---- PlatformInterface ----
 
               override fun openTun(options: TunOptions): Int {
-                  val b = Builder().setSession("Simple VPN").setMtu(options.mtu)
+                  val b = Builder().setSession("Zuno").setMtu(options.mtu)
                   b.addAddress("172.19.0.1", 30)
                   b.addRoute("0.0.0.0", 0)
                   b.addDnsServer(options.dnsServerAddress.value)
                   // Не пускаем в туннель сам клиент
                   runCatching { b.addDisallowedApplication(packageName) }
+                  val bypass = getSharedPreferences("vpn", MODE_PRIVATE).getStringSet("bypass_apps", emptySet()) ?: emptySet()
+                  for (pkg in bypass) runCatching { b.addDisallowedApplication(pkg) }
                   val pfd = b.establish() ?: error("VPN permission not granted")
                   tun = pfd
                   return pfd.fd

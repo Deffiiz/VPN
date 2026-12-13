@@ -170,12 +170,22 @@ jobs:
           /** Разбор ссылок vless/vmess/trojan/ss и подписок, сборка конфига sing-box. */
           object ConfigBuilder {
 
+              /** Отладочная информация о последней загрузке подписки (показывается в ошибке). */
+              @Volatile var lastDebug: String = ""
+
               /** Принимает текст: ссылки-ключи и/или URL подписок (http/https), по одному на строку. */
               fun collectLinks(input: String): List<String> {
                   val result = mutableListOf<String>()
                   for (line in input.lines().map { it.trim() }.filter { it.isNotEmpty() }) {
                       if (line.startsWith("http://") || line.startsWith("https://")) {
-                          runCatching { result += parseSubscription(download(line)) }
+                          try {
+                              val body = download(line)
+                              lastDebug = "Ответ подписки (${body.length} симв.): " +
+                                  body.take(200).replace("\n", " ")
+                              result += parseSubscription(body)
+                          } catch (e: Exception) {
+                              lastDebug = "Ошибка загрузки подписки: " + (e.message ?: e.toString())
+                          }
                       } else {
                           result += line
                       }
@@ -941,7 +951,7 @@ jobs:
                       val parsed = ConfigBuilder.parseServers(links)
                       runOnUiThread {
                           if (config == null) {
-                              VpnState.error = "не удалось разобрать ни одного ключа"
+                              VpnState.error = "не удалось разобрать ни одного ключа. " + ConfigBuilder.lastDebug
                               render()
                           } else {
                               servers = parsed

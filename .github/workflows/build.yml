@@ -49,9 +49,30 @@ jobs:
           cat > 'README.md' <<'SRC_EOF'
           # Simple VPN
 
-          Минимальный Android VPN-клиент на ядре sing-box (libbox).
-          Принимает ключи vless, vmess, trojan, ss и ссылки на подписки,
-          сам выбирает самый быстрый живой сервер. Ключи в приложение не вшиты.
+          Минимальный Android VPN-клиент на ядре [sing-box](https://github.com/SagerNet/sing-box) (libbox).
+          Принимает ключи `vless://`, `vmess://`, `trojan://`, `ss://` и ссылки на подписки,
+          сам выбирает самый быстрый живой сервер (urltest). Ключи в приложение не вшиты.
+
+          ## Как получить APK (без Android Studio)
+
+          1. Создайте на GitHub новый репозиторий и загрузите в него всё содержимое этой папки
+             (включая скрытую папку `.github`).
+          2. Откройте вкладку **Actions** → **Build APK** → **Run workflow**.
+          3. Через 10–20 минут в завершённом запуске внизу, в разделе **Artifacts**, скачайте `SimpleVpn-apk`.
+             Внутри будет `app-release.apk`. Скопируйте его на телефон и установите
+             (разрешите установку из неизвестных источников).
+
+          ## Использование
+
+          Вставьте ключи или ссылку на подписку (по одному в строке) → «Подключить» → разрешите VPN.
+
+          ## Важно
+
+          - Код написан без возможности скомпилировать его, поэтому первая сборка может упасть из-за
+            расхождений в API libbox. Пришлите лог ошибки, и я поправлю. Версия sing-box закреплена
+            в `build.yml` (`SING_BOX_VERSION`).
+          - Бесплатные публичные ключи нестабильны и небезопасны: владелец сервера видит ваш трафик.
+            Не вводите через них пароли и не заходите в банки.
           SRC_EOF
           mkdir -p 'app'
           cat > 'app/build.gradle.kts' <<'SRC_EOF'
@@ -76,6 +97,7 @@ jobs:
               buildTypes {
                   release {
                       isMinifyEnabled = false
+                      // Подписываем debug-ключом, чтобы APK можно было сразу установить
                       signingConfig = signingConfigs.getByName("debug")
                   }
               }
@@ -88,6 +110,7 @@ jobs:
           }
 
           dependencies {
+              // libbox.aar собирается в CI из исходников sing-box (см. .github/workflows/build.yml)
               implementation(files("libs/libbox.aar"))
           }
           SRC_EOF
@@ -138,8 +161,10 @@ jobs:
           import java.net.URL
           import java.net.URLDecoder
 
+          /** Разбор ссылок vless/vmess/trojan/ss и подписок, сборка конфига sing-box. */
           object ConfigBuilder {
 
+              /** Принимает текст: ссылки-ключи и/или URL подписок (http/https), по одному на строку. */
               fun collectLinks(input: String): List<String> {
                   val result = mutableListOf<String>()
                   for (line in input.lines().map { it.trim() }.filter { it.isNotEmpty() }) {
@@ -230,6 +255,7 @@ jobs:
                               .put("server", u.host).put("server_port", u.port)
                               .put("password", URLDecoder.decode(u.rawUserInfo, "UTF-8"))
                               .apply {
+                                  // у trojan TLS включён по умолчанию
                                   (tls(q + ("security" to (q["security"] ?: "tls")), u.host))?.let { put("tls", it) }
                                   transport(q, u.host)?.let { put("transport", it) }
                               }
@@ -277,6 +303,7 @@ jobs:
                   }
               }.getOrNull()
 
+              /** Возвращает JSON-конфиг sing-box или null, если ни одного рабочего ключа не разобрано. */
               fun build(links: List<String>): String? {
                   val outbounds = JSONArray()
                   val tags = JSONArray()
@@ -286,11 +313,13 @@ jobs:
                   }
                   if (tags.length() == 0) return null
 
+                  // urltest сам выбирает самый быстрый из живых серверов
                   outbounds.put(JSONObject().put("type", "urltest").put("tag", "auto")
                       .put("outbounds", tags)
                       .put("url", "https://www.gstatic.com/generate_204")
                       .put("interval", "3m"))
                   outbounds.put(JSONObject().put("type", "direct").put("tag", "direct"))
+                  outbounds.put(JSONObject().put("type", "dns").put("tag", "dns-out"))
 
                   val cfg = JSONObject()
                       .put("log", JSONObject().put("level", "warn"))
@@ -309,6 +338,7 @@ jobs:
                       .put("outbounds", outbounds)
                       .put("route", JSONObject()
                           .put("auto_detect_interface", true)
+                          .put("rules", JSONArray().put(JSONObject().put("protocol", "dns").put("outbound", "dns-out")))
                           .put("final", "auto"))
                   return cfg.toString()
               }
@@ -441,6 +471,7 @@ jobs:
           import io.nekohasekai.libbox.NetworkInterfaceIterator
           import io.nekohasekai.libbox.Notification
           import io.nekohasekai.libbox.PlatformInterface
+          import io.nekohasekai.libbox.SetupOptions
           import io.nekohasekai.libbox.TunOptions
           import io.nekohasekai.libbox.WIFIState
           import java.io.File
@@ -470,7 +501,11 @@ jobs:
                   Thread {
                       try {
                           val config = File(filesDir, "config.json").readText()
-                          Libbox.setup(filesDir.path, filesDir.path, cacheDir.path, false)
+                          Libbox.setup(SetupOptions().apply {
+                              basePath = filesDir.path
+                              workingPath = filesDir.path
+                              tempPath = cacheDir.path
+                          })
                           val service = Libbox.newService(config, this)
                           service.start()
                           box = service
@@ -512,7 +547,8 @@ jobs:
                   val b = Builder().setSession("Simple VPN").setMtu(options.mtu)
                   b.addAddress("172.19.0.1", 30)
                   b.addRoute("0.0.0.0", 0)
-                  runCatching { b.addDnsServer(options.dnsServerAddress) }
+                  b.addDnsServer(options.dnsServerAddress.value)
+                  // Не пускаем в туннель сам клиент
                   runCatching { b.addDisallowedApplication(packageName) }
                   val pfd = b.establish() ?: error("VPN permission not granted")
                   tun = pfd

@@ -1,0 +1,581 @@
+name: Build APK
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      SING_BOX_VERSION: v1.10.7
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Write project files
+        run: |
+          mkdir -p '.'
+          cat > 'settings.gradle.kts' <<'SRC_EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "SimpleVpn"
+          include(":app")
+          SRC_EOF
+          mkdir -p '.'
+          cat > 'build.gradle.kts' <<'SRC_EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          SRC_EOF
+          mkdir -p '.'
+          cat > 'gradle.properties' <<'SRC_EOF'
+          org.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          SRC_EOF
+          mkdir -p '.'
+          cat > 'README.md' <<'SRC_EOF'
+          # Simple VPN
+
+          Минимальный Android VPN-клиент на ядре sing-box (libbox).
+          Принимает ключи vless, vmess, trojan, ss и ссылки на подписки,
+          сам выбирает самый быстрый живой сервер. Ключи в приложение не вшиты.
+          SRC_EOF
+          mkdir -p 'app'
+          cat > 'app/build.gradle.kts' <<'SRC_EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.simplevpn"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.simplevpn"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+                  ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64") }
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                      signingConfig = signingConfigs.getByName("debug")
+                  }
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+              packaging { jniLibs.useLegacyPackaging = true }
+          }
+
+          dependencies {
+              implementation(files("libs/libbox.aar"))
+          }
+          SRC_EOF
+          mkdir -p 'app/src/main'
+          cat > 'app/src/main/AndroidManifest.xml' <<'SRC_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
+              <application
+                  android:allowBackup="false"
+                  android:label="Simple VPN"
+                  android:icon="@android:drawable/ic_lock_lock"
+                  android:usesCleartextTraffic="true"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".SimpleVpnService"
+                      android:exported="false"
+                      android:permission="android.permission.BIND_VPN_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.net.VpnService" />
+                      </intent-filter>
+                  </service>
+              </application>
+          </manifest>
+          SRC_EOF
+          mkdir -p 'app/src/main/java/com/example/simplevpn'
+          cat > 'app/src/main/java/com/example/simplevpn/ConfigBuilder.kt' <<'SRC_EOF'
+          package com.example.simplevpn
+
+          import android.util.Base64
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.net.HttpURLConnection
+          import java.net.URI
+          import java.net.URL
+          import java.net.URLDecoder
+
+          object ConfigBuilder {
+
+              fun collectLinks(input: String): List<String> {
+                  val result = mutableListOf<String>()
+                  for (line in input.lines().map { it.trim() }.filter { it.isNotEmpty() }) {
+                      if (line.startsWith("http://") || line.startsWith("https://")) {
+                          runCatching { result += parseSubscription(download(line)) }
+                      } else {
+                          result += line
+                      }
+                  }
+                  return result
+              }
+
+              private fun download(url: String): String {
+                  val c = URL(url).openConnection() as HttpURLConnection
+                  c.connectTimeout = 15000
+                  c.readTimeout = 15000
+                  c.setRequestProperty("User-Agent", "SimpleVpn/1.0")
+                  return c.inputStream.bufferedReader().use { it.readText() }
+              }
+
+              private fun parseSubscription(body: String): List<String> {
+                  val text = body.trim()
+                  val decoded = if (text.contains("://")) text else String(b64(text))
+                  return decoded.lines().map { it.trim() }.filter { it.contains("://") }
+              }
+
+              private fun b64(s: String): ByteArray {
+                  val clean = s.trim().replace("\n", "").replace("\r", "")
+                  return Base64.decode(clean, Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP)
+              }
+
+              private fun query(u: URI): Map<String, String> =
+                  (u.rawQuery ?: "").split("&").filter { it.contains("=") }.associate {
+                      val (k, v) = it.split("=", limit = 2)
+                      k to URLDecoder.decode(v, "UTF-8")
+                  }
+
+              private fun tls(q: Map<String, String>, host: String): JSONObject? {
+                  val sec = q["security"] ?: "none"
+                  if (sec != "tls" && sec != "reality") return null
+                  val o = JSONObject()
+                      .put("enabled", true)
+                      .put("server_name", q["sni"] ?: q["host"] ?: host)
+                      .put("insecure", q["allowInsecure"] == "1")
+                  q["alpn"]?.let { o.put("alpn", JSONArray(it.split(","))) }
+                  val fp = q["fp"]
+                  if (!fp.isNullOrEmpty() || sec == "reality") {
+                      o.put("utls", JSONObject().put("enabled", true).put("fingerprint", fp ?: "chrome"))
+                  }
+                  if (sec == "reality") {
+                      o.put("reality", JSONObject()
+                          .put("enabled", true)
+                          .put("public_key", q["pbk"] ?: "")
+                          .put("short_id", q["sid"] ?: ""))
+                  }
+                  return o
+              }
+
+              private fun transport(q: Map<String, String>, host: String): JSONObject? {
+                  return when (q["type"] ?: "tcp") {
+                      "ws" -> JSONObject().put("type", "ws")
+                          .put("path", q["path"] ?: "/")
+                          .put("headers", JSONObject().put("Host", q["host"] ?: q["sni"] ?: host))
+                      "grpc" -> JSONObject().put("type", "grpc").put("service_name", q["serviceName"] ?: "")
+                      "http", "h2" -> JSONObject().put("type", "http")
+                          .put("path", q["path"] ?: "/")
+                          .put("host", JSONArray(listOf(q["host"] ?: host)))
+                      else -> null
+                  }
+              }
+
+              fun toOutbound(link: String, tag: String): JSONObject? = runCatching {
+                  when {
+                      link.startsWith("vless://") -> {
+                          val u = URI(link); val q = query(u)
+                          JSONObject().put("type", "vless").put("tag", tag)
+                              .put("server", u.host).put("server_port", u.port)
+                              .put("uuid", u.userInfo)
+                              .apply {
+                                  q["flow"]?.takeIf { it.isNotEmpty() }?.let { put("flow", it) }
+                                  tls(q, u.host)?.let { put("tls", it) }
+                                  transport(q, u.host)?.let { put("transport", it) }
+                              }
+                      }
+                      link.startsWith("trojan://") -> {
+                          val u = URI(link); val q = query(u)
+                          JSONObject().put("type", "trojan").put("tag", tag)
+                              .put("server", u.host).put("server_port", u.port)
+                              .put("password", URLDecoder.decode(u.rawUserInfo, "UTF-8"))
+                              .apply {
+                                  (tls(q + ("security" to (q["security"] ?: "tls")), u.host))?.let { put("tls", it) }
+                                  transport(q, u.host)?.let { put("transport", it) }
+                              }
+                      }
+                      link.startsWith("vmess://") -> {
+                          val j = JSONObject(String(b64(link.removePrefix("vmess://").substringBefore("#"))))
+                          val host = j.getString("add")
+                          val net = j.optString("net", "tcp")
+                          val q = mutableMapOf(
+                              "type" to net,
+                              "host" to j.optString("host"),
+                              "path" to j.optString("path", "/"),
+                              "sni" to j.optString("sni"),
+                              "security" to if (j.optString("tls") == "tls") "tls" else "none",
+                              "serviceName" to j.optString("path")
+                          ).filterValues { it.isNotEmpty() }
+                          JSONObject().put("type", "vmess").put("tag", tag)
+                              .put("server", host).put("server_port", j.get("port").toString().toInt())
+                              .put("uuid", j.getString("id"))
+                              .put("security", j.optString("scy", "auto"))
+                              .put("alter_id", j.optString("aid", "0").toIntOrNull() ?: 0)
+                              .apply {
+                                  tls(q, host)?.let { put("tls", it) }
+                                  transport(q, host)?.let { put("transport", it) }
+                              }
+                      }
+                      link.startsWith("ss://") -> {
+                          var body = link.removePrefix("ss://").substringBefore("#")
+                          body = body.substringBefore("?")
+                          val (userInfo, hostPort) = if (body.contains("@")) {
+                              val ui = body.substringBeforeLast("@")
+                              val dec = if (ui.contains(":")) URLDecoder.decode(ui, "UTF-8") else String(b64(ui))
+                              dec to body.substringAfterLast("@")
+                          } else {
+                              val dec = String(b64(body))
+                              dec.substringBeforeLast("@") to dec.substringAfterLast("@")
+                          }
+                          JSONObject().put("type", "shadowsocks").put("tag", tag)
+                              .put("server", hostPort.substringBeforeLast(":"))
+                              .put("server_port", hostPort.substringAfterLast(":").toInt())
+                              .put("method", userInfo.substringBefore(":"))
+                              .put("password", userInfo.substringAfter(":"))
+                      }
+                      else -> null
+                  }
+              }.getOrNull()
+
+              fun build(links: List<String>): String? {
+                  val outbounds = JSONArray()
+                  val tags = JSONArray()
+                  links.forEachIndexed { i, l ->
+                      val tag = "server-$i"
+                      toOutbound(l, tag)?.let { outbounds.put(it); tags.put(tag) }
+                  }
+                  if (tags.length() == 0) return null
+
+                  outbounds.put(JSONObject().put("type", "urltest").put("tag", "auto")
+                      .put("outbounds", tags)
+                      .put("url", "https://www.gstatic.com/generate_204")
+                      .put("interval", "3m"))
+                  outbounds.put(JSONObject().put("type", "direct").put("tag", "direct"))
+
+                  val cfg = JSONObject()
+                      .put("log", JSONObject().put("level", "warn"))
+                      .put("dns", JSONObject().put("servers", JSONArray()
+                          .put(JSONObject().put("tag", "remote").put("address", "https://1.1.1.1/dns-query").put("detour", "auto"))
+                          .put(JSONObject().put("tag", "local").put("address", "local").put("detour", "direct")))
+                          .put("rules", JSONArray().put(JSONObject().put("outbound", "any").put("server", "local")))
+                          .put("final", "remote"))
+                      .put("inbounds", JSONArray().put(JSONObject()
+                          .put("type", "tun").put("tag", "tun-in")
+                          .put("address", JSONArray().put("172.19.0.1/30"))
+                          .put("mtu", 1400)
+                          .put("auto_route", true)
+                          .put("stack", "gvisor")
+                          .put("sniff", true)))
+                      .put("outbounds", outbounds)
+                      .put("route", JSONObject()
+                          .put("auto_detect_interface", true)
+                          .put("final", "auto"))
+                  return cfg.toString()
+              }
+          }
+          SRC_EOF
+          mkdir -p 'app/src/main/java/com/example/simplevpn'
+          cat > 'app/src/main/java/com/example/simplevpn/MainActivity.kt' <<'SRC_EOF'
+          package com.example.simplevpn
+
+          import android.app.Activity
+          import android.content.Intent
+          import android.graphics.Typeface
+          import android.net.VpnService
+          import android.os.Bundle
+          import android.text.InputType
+          import android.view.Gravity
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import java.io.File
+
+          class MainActivity : Activity() {
+
+              private lateinit var input: EditText
+              private lateinit var button: Button
+              private lateinit var status: TextView
+              private val prefs by lazy { getSharedPreferences("vpn", MODE_PRIVATE) }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val pad = (16 * resources.displayMetrics.density).toInt()
+
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(pad, pad * 2, pad, pad)
+                  }
+                  root.addView(TextView(this).apply {
+                      text = "Simple VPN"; textSize = 26f; typeface = Typeface.DEFAULT_BOLD
+                  })
+                  root.addView(TextView(this).apply {
+                      text = "Вставьте ключи (vless://, vmess://, trojan://, ss://) или ссылку на подписку (https://…), по одному в строке. Приложение выберет самый быстрый рабочий сервер."
+                      setPadding(0, pad / 2, 0, pad / 2)
+                  })
+                  input = EditText(this).apply {
+                      inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                      minLines = 6; gravity = Gravity.TOP
+                      setText(prefs.getString("input", ""))
+                      hint = "vless://…\nhttps://example.com/sub"
+                  }
+                  root.addView(input, LinearLayout.LayoutParams(-1, 0, 1f))
+
+                  status = TextView(this).apply { setPadding(0, pad, 0, pad / 2) }
+                  root.addView(status)
+
+                  button = Button(this).apply { setOnClickListener { onButton() } }
+                  root.addView(button, LinearLayout.LayoutParams(-1, -2))
+
+                  setContentView(root)
+                  VpnState.listener = { runOnUiThread { render() } }
+                  render()
+              }
+
+              override fun onDestroy() {
+                  VpnState.listener = null
+                  super.onDestroy()
+              }
+
+              private fun render(busy: String? = null) {
+                  button.text = if (VpnState.running) "Отключить" else "Подключить"
+                  button.isEnabled = busy == null
+                  status.text = busy
+                      ?: VpnState.error?.let { "Ошибка: $it" }
+                      ?: if (VpnState.running) "Подключено" else "Отключено"
+              }
+
+              private fun onButton() {
+                  if (VpnState.running) {
+                      startService(Intent(this, SimpleVpnService::class.java).setAction(SimpleVpnService.ACTION_STOP))
+                      return
+                  }
+                  val text = input.text.toString()
+                  prefs.edit().putString("input", text).apply()
+                  render("Загружаю и разбираю ключи…")
+                  Thread {
+                      val links = ConfigBuilder.collectLinks(text)
+                      val config = ConfigBuilder.build(links)
+                      runOnUiThread {
+                          if (config == null) {
+                              VpnState.error = "не удалось разобрать ни одного ключа"
+                              render()
+                          } else {
+                              File(filesDir, "config.json").writeText(config)
+                              VpnState.error = null
+                              requestPermissionAndStart()
+                          }
+                      }
+                  }.start()
+              }
+
+              private fun requestPermissionAndStart() {
+                  val prepare = VpnService.prepare(this)
+                  if (prepare != null) startActivityForResult(prepare, REQ_VPN) else startVpn()
+              }
+
+              @Deprecated("Deprecated in Java")
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (requestCode == REQ_VPN && resultCode == RESULT_OK) startVpn() else render()
+              }
+
+              private fun startVpn() {
+                  startService(Intent(this, SimpleVpnService::class.java))
+                  render("Подключаюсь…")
+              }
+
+              companion object { const val REQ_VPN = 1 }
+          }
+          SRC_EOF
+          mkdir -p 'app/src/main/java/com/example/simplevpn'
+          cat > 'app/src/main/java/com/example/simplevpn/SimpleVpnService.kt' <<'SRC_EOF'
+          package com.example.simplevpn
+
+          import android.content.Intent
+          import android.net.VpnService
+          import android.os.ParcelFileDescriptor
+          import io.nekohasekai.libbox.BoxService
+          import io.nekohasekai.libbox.InterfaceUpdateListener
+          import io.nekohasekai.libbox.Libbox
+          import io.nekohasekai.libbox.NetworkInterfaceIterator
+          import io.nekohasekai.libbox.Notification
+          import io.nekohasekai.libbox.PlatformInterface
+          import io.nekohasekai.libbox.TunOptions
+          import io.nekohasekai.libbox.WIFIState
+          import java.io.File
+
+          object VpnState {
+              @Volatile var running = false
+              @Volatile var error: String? = null
+              @Volatile var listener: (() -> Unit)? = null
+              fun notifyChanged() { listener?.invoke() }
+          }
+
+          class SimpleVpnService : VpnService(), PlatformInterface {
+
+              private var box: BoxService? = null
+              private var tun: ParcelFileDescriptor? = null
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  when (intent?.action) {
+                      ACTION_STOP -> stopVpn()
+                      else -> startVpn()
+                  }
+                  return START_NOT_STICKY
+              }
+
+              private fun startVpn() {
+                  if (box != null) return
+                  Thread {
+                      try {
+                          val config = File(filesDir, "config.json").readText()
+                          Libbox.setup(filesDir.path, filesDir.path, cacheDir.path, false)
+                          val service = Libbox.newService(config, this)
+                          service.start()
+                          box = service
+                          VpnState.error = null
+                          VpnState.running = true
+                      } catch (e: Throwable) {
+                          VpnState.error = e.message ?: e.toString()
+                          VpnState.running = false
+                          stopSelf()
+                      }
+                      VpnState.notifyChanged()
+                  }.start()
+              }
+
+              private fun stopVpn() {
+                  Thread {
+                      runCatching { box?.close() }
+                      box = null
+                      runCatching { tun?.close() }
+                      tun = null
+                      VpnState.running = false
+                      VpnState.notifyChanged()
+                      stopSelf()
+                  }.start()
+              }
+
+              override fun onDestroy() {
+                  runCatching { box?.close() }
+                  VpnState.running = false
+                  VpnState.notifyChanged()
+                  super.onDestroy()
+              }
+
+              override fun onRevoke() = stopVpn()
+
+              // ---- PlatformInterface ----
+
+              override fun openTun(options: TunOptions): Int {
+                  val b = Builder().setSession("Simple VPN").setMtu(options.mtu)
+                  b.addAddress("172.19.0.1", 30)
+                  b.addRoute("0.0.0.0", 0)
+                  runCatching { b.addDnsServer(options.dnsServerAddress) }
+                  runCatching { b.addDisallowedApplication(packageName) }
+                  val pfd = b.establish() ?: error("VPN permission not granted")
+                  tun = pfd
+                  return pfd.fd
+              }
+
+              override fun usePlatformAutoDetectInterfaceControl(): Boolean = true
+              override fun autoDetectInterfaceControl(fd: Int) { protect(fd) }
+              override fun writeLog(message: String?) {}
+              override fun useProcFS(): Boolean = android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.Q
+              override fun findConnectionOwner(
+                  ipProtocol: Int, sourceAddress: String?, sourcePort: Int,
+                  destinationAddress: String?, destinationPort: Int
+              ): Int = -1
+              override fun packageNameByUid(uid: Int): String = ""
+              override fun uidByPackageName(packageName: String?): Int = -1
+              override fun usePlatformDefaultInterfaceMonitor(): Boolean = false
+              override fun startDefaultInterfaceMonitor(listener: InterfaceUpdateListener?) {}
+              override fun closeDefaultInterfaceMonitor(listener: InterfaceUpdateListener?) {}
+              override fun usePlatformInterfaceGetter(): Boolean = false
+              override fun getInterfaces(): NetworkInterfaceIterator? = null
+              override fun underNetworkExtension(): Boolean = false
+              override fun includeAllNetworks(): Boolean = false
+              override fun readWIFIState(): WIFIState? = null
+              override fun clearDNSCache() {}
+              override fun sendNotification(notification: Notification?) {}
+
+              companion object {
+                  const val ACTION_STOP = "com.example.simplevpn.STOP"
+              }
+          }
+          SRC_EOF
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Build libbox.aar from sing-box sources
+        run: |
+          git clone --depth 1 -b "$SING_BOX_VERSION" https://github.com/SagerNet/sing-box.git
+          cd sing-box
+          go install -v github.com/sagernet/gomobile/cmd/gomobile@v0.1.4
+          go install -v github.com/sagernet/gomobile/cmd/gobind@v0.1.4
+          export PATH="$PATH:$(go env GOPATH)/bin"
+          export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME}"
+          gomobile init
+          go run ./cmd/internal/build_libbox -target android
+          mkdir -p "$GITHUB_WORKSPACE/app/libs"
+          cp libbox.aar "$GITHUB_WORKSPACE/app/libs/libbox.aar"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Build APK
+        run: gradle assembleRelease --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SimpleVpn-apk
+          path: app/build/outputs/apk/release/*.apk

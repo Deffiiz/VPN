@@ -121,6 +121,7 @@ jobs:
 
               <uses-permission android:name="android.permission.INTERNET" />
               <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+              <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
 
               <application
                   android:allowBackup="false"
@@ -577,8 +578,15 @@ jobs:
           package com.example.simplevpn
 
           import android.content.Intent
+          import android.net.ConnectivityManager
+          import android.net.LinkProperties
+          import android.net.Network
+          import android.net.NetworkCapabilities
+          import android.net.NetworkRequest
           import android.net.VpnService
           import android.os.ParcelFileDescriptor
+          import android.system.OsConstants
+          import java.lang.reflect.Proxy
           import io.nekohasekai.libbox.BoxService
           import io.nekohasekai.libbox.InterfaceUpdateListener
           import io.nekohasekai.libbox.Libbox
@@ -679,11 +687,130 @@ jobs:
               ): Int = -1
               override fun packageNameByUid(uid: Int): String = ""
               override fun uidByPackageName(packageName: String?): Int = -1
-              override fun usePlatformDefaultInterfaceMonitor(): Boolean = false
-              override fun startDefaultInterfaceMonitor(listener: InterfaceUpdateListener?) {}
-              override fun closeDefaultInterfaceMonitor(listener: InterfaceUpdateListener?) {}
-              override fun usePlatformInterfaceGetter(): Boolean = false
-              override fun getInterfaces(): NetworkInterfaceIterator? = null
+              // Android 11+ запрещает netlink, поэтому сетевые интерфейсы ядру отдаём мы сами.
+              // Классы libbox создаются через рефлексию, чтобы код не зависел от точной версии API.
+              private val cm by lazy { getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager }
+              private var monitorCallback: ConnectivityManager.NetworkCallback? = null
+              private var ifaceListener: InterfaceUpdateListener? = null
+
+              override fun usePlatformDefaultInterfaceMonitor(): Boolean = true
+
+              override fun startDefaultInterfaceMonitor(listener: InterfaceUpdateListener?) {
+                  ifaceListener = listener
+                  val cb = object : ConnectivityManager.NetworkCallback() {
+                      override fun onAvailable(network: Network) { reportDefault(network) }
+                      override fun onLost(network: Network) { reportDefault(cm.activeNetwork?.takeIf { it != network }) }
+                      override fun onLinkPropertiesChanged(network: Network, lp: LinkProperties) { reportDefault(network) }
+                  }
+                  monitorCallback = cb
+                  val req = NetworkRequest.Builder()
+                      .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                      .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
+                      .build()
+                  cm.requestNetwork(req, cb)
+              }
+
+              override fun closeDefaultInterfaceMonitor(listener: InterfaceUpdateListener?) {
+                  monitorCallback?.let { runCatching { cm.unregisterNetworkCallback(it) } }
+                  monitorCallback = null
+                  ifaceListener = null
+              }
+
+              private fun reportDefault(network: Network?) {
+                  val l = ifaceListener ?: return
+                  var name = ""
+                  var index = -1
+                  if (network != null) {
+                      name = cm.getLinkProperties(network)?.interfaceName ?: return
+                      index = runCatching { java.net.NetworkInterface.getByName(name).index }.getOrNull() ?: return
+                  }
+                  val m = l.javaClass.methods.firstOrNull { it.name == "updateDefaultInterface" } ?: return
+                  val args = m.parameterTypes.map { t ->
+                      when (t.name) {
+                          "java.lang.String" -> name
+                          "int", "java.lang.Integer" -> index
+                          "long", "java.lang.Long" -> index.toLong()
+                          "boolean", "java.lang.Boolean" -> false
+                          else -> null
+                      }
+                  }.toTypedArray()
+                  runCatching { m.invoke(l, *args) }
+              }
+
+              override fun usePlatformInterfaceGetter(): Boolean = true
+
+              override fun getInterfaces(): NetworkInterfaceIterator {
+                  val result = mutableListOf<Any>()
+                  val javaIfs = runCatching { java.net.NetworkInterface.getNetworkInterfaces().toList() }
+                      .getOrDefault(emptyList())
+                  for (network in cm.allNetworks) {
+                      val lp = cm.getLinkProperties(network) ?: continue
+                      val caps = cm.getNetworkCapabilities(network) ?: continue
+                      val name = lp.interfaceName ?: continue
+                      val ni = javaIfs.find { it.name == name } ?: continue
+                      val type = when {
+                          caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> 0
+                          caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> 1
+                          caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> 2
+                          else -> continue
+                      }
+                      var flags = 0
+                      if (ni.isUp) flags = flags or OsConstants.IFF_UP or OsConstants.IFF_RUNNING
+                      if (ni.isLoopback) flags = flags or OsConstants.IFF_LOOPBACK
+                      if (ni.isPointToPoint) flags = flags or OsConstants.IFF_POINTOPOINT
+                      if (ni.supportsMulticast()) flags = flags or OsConstants.IFF_MULTICAST
+
+                      val box = Class.forName("io.nekohasekai.libbox.NetworkInterface")
+                          .getDeclaredConstructor().newInstance()
+                      setProp(box, "Name", name)
+                      setProp(box, "Index", ni.index)
+                      setProp(box, "MTU", runCatching { ni.mtu }.getOrDefault(1500))
+                      setProp(box, "Flags", flags)
+                      setProp(box, "Type", type)
+                      setProp(box, "Metered", !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED))
+                      setProp(box, "Addresses", listIterator("io.nekohasekai.libbox.StringIterator",
+                          ni.interfaceAddresses.map {
+                              (it.address.hostAddress ?: "").substringBefore('%') + "/" + it.networkPrefixLength
+                          }))
+                      setProp(box, "DNSServer", listIterator("io.nekohasekai.libbox.StringIterator",
+                          lp.dnsServers.mapNotNull { it.hostAddress }))
+                      result.add(box)
+                  }
+                  return listIterator("io.nekohasekai.libbox.NetworkInterfaceIterator", result) as NetworkInterfaceIterator
+              }
+
+              private fun setProp(obj: Any, prop: String, value: Any?) {
+                  val m = obj.javaClass.methods.firstOrNull {
+                      it.name.equals("set$prop", ignoreCase = true) && it.parameterTypes.size == 1
+                  } ?: return
+                  val v: Any? = when (m.parameterTypes[0].name) {
+                      "int", "java.lang.Integer" -> (value as? Number)?.toInt()
+                      "long", "java.lang.Long" -> (value as? Number)?.toLong()
+                      "boolean", "java.lang.Boolean" -> value as? Boolean
+                      "java.lang.String" ->
+                          if (prop == "Type") listOf("wifi", "cellular", "ethernet").getOrElse((value as Int)) { "other" }
+                          else value?.toString()
+                      else -> value
+                  }
+                  runCatching { m.invoke(obj, v) }
+              }
+
+              /** Реализует libbox-итератор (hasNext/next/len) для произвольного списка. */
+              private fun listIterator(interfaceName: String, items: List<Any>): Any {
+                  val cls = Class.forName(interfaceName)
+                  val it = items.iterator()
+                  return Proxy.newProxyInstance(cls.classLoader, arrayOf(cls)) { proxy, m, args ->
+                      when (m.name) {
+                          "hasNext" -> it.hasNext()
+                          "next" -> it.next()
+                          "len" -> if (m.returnType.name == "long") items.size.toLong() else items.size
+                          "hashCode" -> System.identityHashCode(proxy)
+                          "equals" -> proxy === args?.firstOrNull()
+                          "toString" -> "iterator"
+                          else -> null
+                      }
+                  }
+              }
               override fun underNetworkExtension(): Boolean = false
               override fun includeAllNetworks(): Boolean = false
               override fun readWIFIState(): WIFIState? = null

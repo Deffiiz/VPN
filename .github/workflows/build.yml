@@ -310,6 +310,9 @@ jobs:
               /** Отладочная информация о последней загрузке подписки (без содержимого ключей). */
               @Volatile var lastDebug: String = ""
 
+              /** Заголовки лимитов подписок: url подписки -> значение subscription-userinfo. */
+              val subInfo = HashMap<String, String>()
+
               /** Максимальный размер ответа подписки. Защищает память телефона от раздутого ответа. */
               private const val MAX_SUB_BYTES = 2_000_000
 
@@ -318,11 +321,13 @@ jobs:
 
               /** Принимает текст: ссылки-ключи и/или URL подписок (https), по одному на строку. */
               fun collectLinks(input: String): List<String> {
+                  subInfo.clear()
                   val result = mutableListOf<String>()
                   for (line in input.lines().map { it.trim() }.filter { it.isNotEmpty() }) {
                       if (line.startsWith("http://") || line.startsWith("https://")) {
                           try {
-                              val body = download(line)
+                              val (body, info) = download(line)
+                              if (info != null) subInfo[line] = info
                               lastDebug = "Ответ подписки: ${body.length} симв., тип: ${describe(body)}"
                               result += parseSubscription(body)
                           } catch (e: Exception) {
@@ -335,8 +340,8 @@ jobs:
                   return result
               }
 
-              /** Скачивает подписку только по https, без редиректов, с ограничением размера. */
-              private fun download(url: String): String {
+              /** Скачивает подписку только по https, без редиректов, с ограничением размера. Возвращает тело и заголовок лимитов. */
+              private fun download(url: String): Pair<String, String?> {
                   require(url.startsWith("https://")) { "подписка должна открываться по https" }
                   val c = URL(url).openConnection() as HttpURLConnection
                   c.connectTimeout = 15000
@@ -345,6 +350,7 @@ jobs:
                   c.setRequestProperty("User-Agent", "sing-box")
                   val code = c.responseCode
                   if (code !in 200..299) throw IllegalStateException("сервер ответил HTTP $code")
+                  val info = c.getHeaderField("subscription-userinfo")
                   c.inputStream.use { stream ->
                       val out = ByteArrayOutputStream()
                       val buf = ByteArray(8192)
@@ -354,8 +360,21 @@ jobs:
                           out.write(buf, 0, n)
                           if (out.size() > MAX_SUB_BYTES) throw IllegalStateException("ответ слишком большой")
                       }
-                      return String(out.toByteArray(), Charsets.UTF_8)
+                      return Pair(String(out.toByteArray(), Charsets.UTF_8), info)
                   }
+              }
+
+              /** Разбирает заголовок subscription-userinfo: upload=..; download=..; total=..; expire=.. */
+              fun parseUserInfo(raw: String): Map<String, Long> {
+                  val result = HashMap<String, Long>()
+                  for (part in raw.split(";")) {
+                      val kv = part.trim().split("=", limit = 2)
+                      if (kv.size == 2) {
+                          val v = kv[1].trim().toLongOrNull()
+                          if (v != null) result[kv[0].trim().lowercase()] = v
+                      }
+                  }
+                  return result
               }
 
               /** Описывает тип ответа без вывода самого содержимого. */
@@ -523,7 +542,7 @@ jobs:
                       val n = i + 1
                       if (line.startsWith("http://") || line.startsWith("https://")) {
                           try {
-                              val body = download(line)
+                              val (body, _) = download(line)
                               val keys = parseSubscription(body)
                               val valid = keys.count { toOutbound(it, "x") != null }
                               if (valid > 0) {
@@ -671,6 +690,10 @@ jobs:
           import java.io.File
           import java.net.InetSocketAddress
           import java.net.Socket
+          import java.net.URI
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
           import java.util.concurrent.Executors
           import java.util.concurrent.atomic.AtomicInteger
 
@@ -691,6 +714,7 @@ jobs:
 
               private val prefs by lazy { getSharedPreferences("vpn", MODE_PRIVATE) }
               private val handler = Handler(Looper.getMainLooper())
+              private val dateFmt by lazy { SimpleDateFormat("dd.MM.yyyy", Locale("ru")) }
 
               private lateinit var input: EditText
               private lateinit var core: TextView
@@ -700,6 +724,8 @@ jobs:
               private lateinit var downView: TextView
               private lateinit var upView: TextView
               private lateinit var timeView: TextView
+              private lateinit var subCard: LinearLayout
+              private lateinit var subText: TextView
               private lateinit var serverList: LinearLayout
               private lateinit var emptyHint: TextView
               private lateinit var appsSub: TextView
@@ -751,8 +777,9 @@ jobs:
 
               private fun fmt(b: Long): String = when {
                   b < 1024 -> "$b Б"
-                  b < 1024 * 1024 -> String.format("%.1f КБ", b / 1024.0)
-                  else -> String.format("%.1f МБ", b / 1048576.0)
+                  b < 1024L * 1024 -> String.format("%.1f КБ", b / 1024.0)
+                  b < 1024L * 1024 * 1024 -> String.format("%.1f МБ", b / 1048576.0)
+                  else -> String.format("%.2f ГБ", b / 1073741824.0)
               }
 
               // ---- хранилище серверов ----
@@ -784,6 +811,55 @@ jobs:
                       val custom = names.optString(s.link, "")
                       if (custom.isNotEmpty()) ConfigBuilder.Server(s.link, custom, s.type, s.host, s.port) else s
                   }
+              }
+
+              // ---- лимиты подписки ----
+              /** Сохраняет заголовки лимитов текущих подписок (только хост, без ссылки). */
+              private fun saveSubInfo() {
+                  val o = JSONObject()
+                  for ((url, info) in ConfigBuilder.subInfo) o.put(url, info)
+                  prefs.edit().putString("subinfo", o.toString()).apply()
+              }
+
+              private fun renderSubInfo() {
+                  val json = prefs.getString("subinfo", "") ?: ""
+                  val text = if (json.isEmpty()) "" else formatSubInfo(json)
+                  if (text.isEmpty()) {
+                      subCard.visibility = View.GONE
+                      return
+                  }
+                  subText.text = text
+                  subCard.visibility = View.VISIBLE
+              }
+
+              private fun formatSubInfo(json: String): String {
+                  val obj = runCatching { JSONObject(json) }.getOrNull() ?: return ""
+                  val sb = StringBuilder()
+                  val now = System.currentTimeMillis()
+                  for (key in obj.keys()) {
+                      val host = runCatching { URI(key).host }.getOrNull() ?: "подписка"
+                      val info = ConfigBuilder.parseUserInfo(obj.optString(key))
+                      if (info.isEmpty()) {
+                          sb.append("$host: сервис не передал данные о трафике и сроке\n")
+                          continue
+                      }
+                      val used = (info["upload"] ?: 0L) + (info["download"] ?: 0L)
+                      val total = info["total"] ?: 0L
+                      val expire = info["expire"] ?: 0L
+                      sb.append(host).append(": трафик ").append(fmt(used))
+                      sb.append(if (total > 0) " из " + fmt(total) else " (лимита нет)")
+                      if (total > 0 && used >= total) sb.append(", лимит исчерпан")
+                      sb.append(", ")
+                      sb.append(
+                          when {
+                              expire <= 0 -> "срок бессрочный"
+                              expire * 1000 < now -> "срок истёк " + dateFmt.format(Date(expire * 1000))
+                              else -> "действует до " + dateFmt.format(Date(expire * 1000))
+                          }
+                      )
+                      sb.append("\n")
+                  }
+                  return sb.toString().trim()
               }
 
               // ---- UI ----
@@ -840,6 +916,14 @@ jobs:
                   statsRow.addView(upView, LinearLayout.LayoutParams(0, -2, 1f))
                   statsRow.addView(timeView, LinearLayout.LayoutParams(0, -2, 1f))
                   root.addView(statsRow, lp(-1, -2, b = 14))
+
+                  // карточка лимитов подписки (скрыта, пока подписки нет)
+                  subCard = cardView()
+                  subCard.visibility = View.GONE
+                  subCard.addView(label("Подписка", 15f, textMain, true), lp(-1, -2, b = 6))
+                  subText = label("", 13f, textDim)
+                  subCard.addView(subText, lp(-1, -2))
+                  root.addView(subCard, lp(-1, -2, b = 14))
 
                   // серверы
                   val serversCard = cardView()
@@ -927,6 +1011,7 @@ jobs:
 
                   servers = loadServers()
                   renderServers()
+                  renderSubInfo()
                   refreshSettings()
                   VpnState.listener = { runOnUiThread { render() } }
                   render()
@@ -1245,6 +1330,7 @@ jobs:
                   Thread {
                       val links = ConfigBuilder.collectLinks(text)
                       val parsed = ConfigBuilder.parseServers(links)
+                      if (text.isNotBlank()) saveSubInfo()
                       runOnUiThread {
                           if (parsed.isEmpty()) {
                               Toast.makeText(this, "Серверы не найдены. Нажмите «Проверить».", Toast.LENGTH_LONG).show()
@@ -1254,6 +1340,7 @@ jobs:
                               renderServers()
                               pingAll()
                           }
+                          renderSubInfo()
                           render()
                       }
                   }.start()
@@ -1335,12 +1422,14 @@ jobs:
                   render("Загружаю и разбираю ключи…")
                   Thread {
                       var links = ConfigBuilder.collectLinks(text)
+                      if (text.isNotBlank()) saveSubInfo()
                       if (links.isEmpty()) links = cachedLinks() else saveLinks(links)
                       val active = activeLinks(links)
                       val sel = selectedLink().takeIf { it.isNotEmpty() && active.contains(it) }
                       val dns = ConfigBuilder.DNS_URLS[prefs.getInt("dns", 0).coerceIn(0, ConfigBuilder.DNS_URLS.size - 1)]
                       val config = ConfigBuilder.build(active, sel, dns, prefs.getBoolean("bypass_lan", true))
                       runOnUiThread {
+                          renderSubInfo()
                           if (config == null) {
                               VpnState.error = "нет рабочих серверов. Нажмите «Проверить». " + ConfigBuilder.lastDebug
                               render()

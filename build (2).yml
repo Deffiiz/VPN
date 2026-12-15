@@ -1,0 +1,2206 @@
+name: Build APK
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      SING_BOX_VERSION: v1.10.7
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Write project files
+        run: |
+          [ -f zuno_icon.png ] || { echo 'Загрузите zuno_icon.png в корень репозитория'; exit 1; }
+          mkdir -p 'app/src/main/res/mipmap-xxxhdpi'
+          cp zuno_icon.png app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
+          mkdir -p 'app/src/main/res/layout'
+          mkdir -p 'app/src/main/res/drawable'
+          mkdir -p 'app/src/main/res/xml'
+          mkdir -p '.'
+          cat > 'settings.gradle.kts' <<'SRC_EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "SimpleVpn"
+          include(":app")
+          SRC_EOF
+          mkdir -p '.'
+          cat > 'build.gradle.kts' <<'SRC_EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          SRC_EOF
+          mkdir -p '.'
+          cat > 'gradle.properties' <<'SRC_EOF'
+          org.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          SRC_EOF
+          mkdir -p '.'
+          cat > 'README.md' <<'SRC_EOF'
+          # Simple VPN
+
+          Минимальный Android VPN-клиент на ядре [sing-box](https://github.com/SagerNet/sing-box) (libbox).
+          Принимает ключи `vless://`, `vmess://`, `trojan://`, `ss://`, `hysteria2://`, `tuic://`,
+          несколько подписок (только https) в виде списка ссылок, base64 или JSON sing-box.
+          Сам выбирает самый быстрый живой сервер (urltest). Ключи в приложение не вшиты.
+
+          ## Как получить APK (без Android Studio)
+
+          1. Создайте на GitHub новый репозиторий и загрузите в него всё содержимое этой папки
+             (включая скрытую папку `.github`).
+          2. Откройте вкладку **Actions** → **Build APK** → **Run workflow**.
+          3. Через 10–20 минут в завершённом запуске внизу, в разделе **Artifacts**, скачайте `SimpleVpn-apk`.
+             Внутри будет `app-release.apk`. Скопируйте его на телефон и установите
+             (разрешите установку из неизвестных источников).
+
+          ## Использование
+
+          Добавьте подписки кнопкой ДОБАВИТЬ или вставьте ключи в поле → «Сохранить» → «Подключить» → разрешите VPN.
+          «Проверить» покажет, какие строки не подходят и почему. Тема меняется в настройках.
+
+          ## Важно
+
+          - Бесплатные публичные ключи нестабильны и небезопасны: владелец сервера видит ваш трафик.
+            Не вводите через них пароли и не заходите в банки.
+          - Ключи с `allowInsecure=1` не проверяют сертификат сервера. Такой трафик могут подменить.
+          - Транспорт `xhttp` не поддерживается: для него нужен Xray-core.
+          SRC_EOF
+          mkdir -p 'app'
+          cat > 'app/build.gradle.kts' <<'SRC_EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.simplevpn"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.simplevpn"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+                  ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64") }
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                      // Подписываем debug-ключом, чтобы APK можно было сразу установить
+                      signingConfig = signingConfigs.getByName("debug")
+                  }
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+              packaging { jniLibs.useLegacyPackaging = true }
+          }
+
+          dependencies {
+              // libbox.aar собирается в CI из исходников sing-box (см. .github/workflows/build.yml)
+              implementation(files("libs/libbox.aar"))
+          }
+          SRC_EOF
+          mkdir -p 'app/src/main'
+          cat > 'app/src/main/AndroidManifest.xml' <<'SRC_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+              <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
+              <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+              <application
+                  android:allowBackup="false"
+                  android:label="Zuno"
+                  android:icon="@mipmap/ic_launcher"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:windowSoftInputMode="adjustResize"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".SimpleVpnService"
+                      android:exported="false"
+                      android:permission="android.permission.BIND_VPN_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.net.VpnService" />
+                      </intent-filter>
+                  </service>
+
+                  <!-- Виджет: экспортирован только для системного обновления -->
+                  <receiver
+                      android:name=".VpnWidget"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.appwidget.provider"
+                          android:resource="@xml/vpn_widget_info" />
+                  </receiver>
+
+                  <!-- Нажатие на кнопку виджета: закрыт от других приложений -->
+                  <receiver
+                      android:name=".WidgetToggleReceiver"
+                      android:exported="false" />
+              </application>
+          </manifest>
+          SRC_EOF
+          cat > 'app/src/main/res/layout/widget_vpn.xml' <<'SRC_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:padding="4dp">
+
+              <TextView
+                  android:id="@+id/widget_btn"
+                  android:layout_width="match_parent"
+                  android:layout_height="match_parent"
+                  android:gravity="center"
+                  android:text="ВКЛ"
+                  android:textColor="#FFFFFF"
+                  android:textStyle="bold"
+                  android:textSize="16sp" />
+          </FrameLayout>
+          SRC_EOF
+          cat > 'app/src/main/res/drawable/widget_on.xml' <<'SRC_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android"
+              android:shape="rectangle">
+              <gradient
+                  android:startColor="#A78BFA"
+                  android:endColor="#6D28D9"
+                  android:angle="45" />
+              <corners android:radius="18dp" />
+          </shape>
+          SRC_EOF
+          cat > 'app/src/main/res/drawable/widget_off.xml' <<'SRC_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android"
+              android:shape="rectangle">
+              <solid android:color="#231B3A" />
+              <corners android:radius="18dp" />
+          </shape>
+          SRC_EOF
+          cat > 'app/src/main/res/xml/vpn_widget_info.xml' <<'SRC_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+              android:minWidth="110dp"
+              android:minHeight="50dp"
+              android:updatePeriodMillis="0"
+              android:initialLayout="@layout/widget_vpn"
+              android:resizeMode="horizontal|vertical"
+              android:widgetCategory="home_screen" />
+          SRC_EOF
+          mkdir -p 'app/src/main/java/com/example/simplevpn'
+          cat > 'app/src/main/java/com/example/simplevpn/VpnWidget.kt' <<'SRC_EOF'
+          package com.example.simplevpn
+
+          import android.app.PendingIntent
+          import android.appwidget.AppWidgetManager
+          import android.appwidget.AppWidgetProvider
+          import android.content.ComponentName
+          import android.content.Context
+          import android.content.Intent
+          import android.widget.RemoteViews
+
+          /** Виджет на рабочий стол: одна кнопка включения и выключения VPN. */
+          class VpnWidget : AppWidgetProvider() {
+
+              override fun onUpdate(context: Context, mgr: AppWidgetManager, ids: IntArray) {
+                  for (id in ids) mgr.updateAppWidget(id, views(context))
+              }
+
+              companion object {
+                  fun views(ctx: Context): RemoteViews {
+                      val v = RemoteViews(ctx.packageName, R.layout.widget_vpn)
+                      val on = VpnState.running
+                      v.setTextViewText(R.id.widget_btn, if (on) "ВЫКЛ" else "ВКЛ")
+                      v.setInt(
+                          R.id.widget_btn,
+                          "setBackgroundResource",
+                          if (on) R.drawable.widget_on else R.drawable.widget_off
+                      )
+                      // Явный intent на закрытый приёмник: другие приложения его не вызовут
+                      val pi = PendingIntent.getBroadcast(
+                          ctx, 0,
+                          Intent(ctx, WidgetToggleReceiver::class.java),
+                          PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                      )
+                      v.setOnClickPendingIntent(R.id.widget_btn, pi)
+                      return v
+                  }
+
+                  /** Обновляет все экземпляры виджета (вызывается при смене состояния VPN). */
+                  fun refresh(ctx: Context) {
+                      val mgr = AppWidgetManager.getInstance(ctx)
+                      val ids = mgr.getAppWidgetIds(ComponentName(ctx, VpnWidget::class.java))
+                      for (id in ids) mgr.updateAppWidget(id, views(ctx))
+                  }
+              }
+          }
+          SRC_EOF
+          cat > 'app/src/main/java/com/example/simplevpn/WidgetToggleReceiver.kt' <<'SRC_EOF'
+          package com.example.simplevpn
+
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+
+          /** Обрабатывает нажатие на виджет. Не экспортирован, поэтому другие приложения его не вызовут. */
+          class WidgetToggleReceiver : BroadcastReceiver() {
+              override fun onReceive(context: Context, intent: Intent) {
+                  if (VpnState.running) {
+                      context.startService(
+                          Intent(context, SimpleVpnService::class.java).setAction(SimpleVpnService.ACTION_STOP)
+                      )
+                  } else {
+                      // Первое подключение требует подтверждения VPN в самом приложении
+                      context.startActivity(
+                          Intent(context, MainActivity::class.java)
+                              .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                      )
+                  }
+              }
+          }
+          SRC_EOF
+          cat > 'app/src/main/java/com/example/simplevpn/ConfigBuilder.kt' <<'SRC_EOF'
+          package com.example.simplevpn
+
+          import android.util.Base64
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.io.ByteArrayOutputStream
+          import java.net.HttpURLConnection
+          import java.net.URI
+          import java.net.URL
+          import java.net.URLDecoder
+          import java.net.URLEncoder
+
+          /** Разбор ссылок и подписок, сборка конфига sing-box. */
+          object ConfigBuilder {
+
+              /** Отладочная информация о последней загрузке подписки (без содержимого ключей). */
+              @Volatile var lastDebug: String = ""
+
+              /** Заголовки лимитов: url подписки -> значение subscription-userinfo. */
+              val subInfo = HashMap<String, String>()
+
+              /** Максимальный размер ответа подписки. Защищает память телефона от раздутого ответа. */
+              private const val MAX_SUB_BYTES = 2_000_000
+
+              /** Транспорты для vless и trojan, которые понимает sing-box в этой сборке. */
+              private val SUPPORTED_TRANSPORTS = listOf("tcp", "ws", "grpc", "http", "h2", "httpupgrade")
+
+              /** Протоколы, которые приложение умеет разбирать. singbox — внутренний формат из JSON-подписки. */
+              private val SUPPORTED_PROTOCOLS = listOf("vless", "vmess", "trojan", "ss", "hysteria2", "hy2", "tuic", "singbox")
+
+              /** Типы outbound из JSON-подписки sing-box, которые мы берём. */
+              private val SINGBOX_TYPES = listOf("vless", "vmess", "trojan", "shadowsocks", "hysteria2", "tuic")
+
+              /** Принимает текст: ссылки-ключи и/или URL подписок (https), по одному на строку. */
+              fun collectLinks(input: String): List<String> {
+                  subInfo.clear()
+                  val result = mutableListOf<String>()
+                  for (line in input.lines().map { it.trim() }.filter { it.isNotEmpty() }) {
+                      if (line.startsWith("http://") || line.startsWith("https://")) {
+                          try {
+                              val (body, info) = download(line)
+                              if (info != null) subInfo[line] = info
+                              lastDebug = "Ответ подписки: ${body.length} симв., тип: ${describe(body)}"
+                              result += parseSubscription(body)
+                          } catch (e: Exception) {
+                              lastDebug = "Ошибка загрузки подписки: " + (e.message ?: e.javaClass.simpleName)
+                          }
+                      } else {
+                          result += line
+                      }
+                  }
+                  return result
+              }
+
+              /** Скачивает подписку только по https, без редиректов, с ограничением размера. */
+              private fun download(url: String): Pair<String, String?> {
+                  require(url.startsWith("https://")) { "подписка должна открываться по https" }
+                  val c = URL(url).openConnection() as HttpURLConnection
+                  c.connectTimeout = 15000
+                  c.readTimeout = 15000
+                  c.instanceFollowRedirects = false
+                  c.setRequestProperty("User-Agent", "sing-box")
+                  val code = c.responseCode
+                  if (code !in 200..299) throw IllegalStateException("сервер ответил HTTP $code")
+                  val info = c.getHeaderField("subscription-userinfo")
+                  c.inputStream.use { stream ->
+                      val out = ByteArrayOutputStream()
+                      val buf = ByteArray(8192)
+                      while (true) {
+                          val n = stream.read(buf)
+                          if (n < 0) break
+                          out.write(buf, 0, n)
+                          if (out.size() > MAX_SUB_BYTES) throw IllegalStateException("ответ слишком большой")
+                      }
+                      return Pair(String(out.toByteArray(), Charsets.UTF_8), info)
+                  }
+              }
+
+              /** Разбирает заголовок subscription-userinfo: upload=..; download=..; total=..; expire=.. */
+              fun parseUserInfo(raw: String): Map<String, Long> {
+                  val result = HashMap<String, Long>()
+                  for (part in raw.split(";")) {
+                      val kv = part.trim().split("=", limit = 2)
+                      if (kv.size == 2) {
+                          val v = kv[1].trim().toLongOrNull()
+                          if (v != null) result[kv[0].trim().lowercase()] = v
+                      }
+                  }
+                  return result
+              }
+
+              /** Описывает тип ответа без вывода самого содержимого. */
+              private fun describe(body: String): String {
+                  val t = body.trim()
+                  return when {
+                      t.startsWith("<") || t.contains("<html", ignoreCase = true) -> "HTML-страница, а не список ключей"
+                      t.startsWith("{") -> "JSON-конфиг sing-box"
+                      t.contains("://") -> "список ссылок"
+                      else -> "закодированный текст (base64) или неизвестный формат"
+                  }
+              }
+
+              /** Превращает ответ подписки в список ссылок. JSON sing-box сводится к внутренним ссылкам singbox://. */
+              private fun parseSubscription(body: String): List<String> {
+                  val text = body.trim()
+                  if (text.startsWith("{")) return parseSingBoxJson(text)
+                  val decoded = if (text.contains("://")) text else String(b64(text)).trim()
+                  if (decoded.startsWith("{")) return parseSingBoxJson(decoded)
+                  return decoded.lines().map { it.trim() }.filter { it.contains("://") }
+              }
+
+              /** Берёт outbounds из JSON sing-box и упаковывает каждый в ссылку singbox://. */
+              private fun parseSingBoxJson(text: String): List<String> {
+                  val root = JSONObject(text)
+                  val arr = root.optJSONArray("outbounds") ?: return emptyList()
+                  val out = mutableListOf<String>()
+                  for (i in 0 until arr.length()) {
+                      val o = arr.optJSONObject(i) ?: continue
+                      if (o.optString("type") !in SINGBOX_TYPES) continue
+                      if (o.optString("server").isEmpty()) continue
+                      val name = o.optString("tag", "server")
+                      val payload = Base64.encodeToString(
+                          o.toString().toByteArray(Charsets.UTF_8),
+                          Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP
+                      )
+                      out += "singbox://$payload#" + URLEncoder.encode(name, "UTF-8")
+                  }
+                  return out
+              }
+
+              private fun b64(s: String): ByteArray {
+                  val clean = s.trim().replace("\n", "").replace("\r", "")
+                  return Base64.decode(clean, Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP)
+              }
+
+              private fun query(u: URI): Map<String, String> =
+                  (u.rawQuery ?: "").split("&").filter { it.contains("=") }.associate {
+                      val (k, v) = it.split("=", limit = 2)
+                      k to URLDecoder.decode(v, "UTF-8")
+                  }
+
+              private fun tls(q: Map<String, String>, host: String): JSONObject? {
+                  val sec = q["security"] ?: "none"
+                  if (sec != "tls" && sec != "reality") return null
+                  val o = JSONObject()
+                      .put("enabled", true)
+                      .put("server_name", q["sni"] ?: q["host"] ?: host)
+                      .put("insecure", q["allowInsecure"] == "1")
+                  q["alpn"]?.let { o.put("alpn", JSONArray(it.split(","))) }
+                  val fp = q["fp"]
+                  if (!fp.isNullOrEmpty() || sec == "reality") {
+                      o.put("utls", JSONObject().put("enabled", true).put("fingerprint", fp ?: "chrome"))
+                  }
+                  if (sec == "reality") {
+                      o.put("reality", JSONObject()
+                          .put("enabled", true)
+                          .put("public_key", q["pbk"] ?: "")
+                          .put("short_id", q["sid"] ?: ""))
+                  }
+                  return o
+              }
+
+              private fun transport(q: Map<String, String>, host: String): JSONObject? {
+                  return when (q["type"] ?: "tcp") {
+                      "ws" -> JSONObject().put("type", "ws")
+                          .put("path", q["path"] ?: "/")
+                          .put("headers", JSONObject().put("Host", q["host"] ?: q["sni"] ?: host))
+                      "grpc" -> JSONObject().put("type", "grpc").put("service_name", q["serviceName"] ?: "")
+                      "http", "h2" -> JSONObject().put("type", "http")
+                          .put("path", q["path"] ?: "/")
+                          .put("host", JSONArray(listOf(q["host"] ?: host)))
+                      "httpupgrade" -> JSONObject().put("type", "httpupgrade")
+                          .put("path", q["path"] ?: "/")
+                          .put("host", q["host"] ?: q["sni"] ?: host)
+                      else -> null
+                  }
+              }
+
+              /** Превращает ссылку в outbound sing-box. Возвращает null, если ссылку не удалось разобрать. */
+              fun toOutbound(link: String, tag: String): JSONObject? = runCatching {
+                  when {
+                      link.startsWith("singbox://") -> {
+                          val payload = link.removePrefix("singbox://").substringBefore("#")
+                          JSONObject(String(b64(payload))).apply {
+                              remove("detour")
+                              put("tag", tag)
+                          }
+                      }
+                      link.startsWith("vless://") -> {
+                          val u = URI(link); val q = query(u)
+                          JSONObject().put("type", "vless").put("tag", tag)
+                              .put("server", u.host).put("server_port", u.port)
+                              .put("uuid", u.userInfo)
+                              .apply {
+                                  q["flow"]?.takeIf { it.isNotEmpty() }?.let { put("flow", it) }
+                                  tls(q, u.host)?.let { put("tls", it) }
+                                  transport(q, u.host)?.let { put("transport", it) }
+                              }
+                      }
+                      link.startsWith("trojan://") -> {
+                          val u = URI(link); val q = query(u)
+                          JSONObject().put("type", "trojan").put("tag", tag)
+                              .put("server", u.host).put("server_port", u.port)
+                              .put("password", URLDecoder.decode(u.rawUserInfo, "UTF-8"))
+                              .apply {
+                                  // у trojan TLS включён по умолчанию
+                                  (tls(q + ("security" to (q["security"] ?: "tls")), u.host))?.let { put("tls", it) }
+                                  transport(q, u.host)?.let { put("transport", it) }
+                              }
+                      }
+                      link.startsWith("hysteria2://") || link.startsWith("hy2://") -> {
+                          val u = URI(link.replaceFirst("hy2://", "hysteria2://"))
+                          val q = query(u)
+                          val tls = JSONObject().put("enabled", true)
+                              .put("server_name", q["sni"] ?: u.host)
+                              .put("insecure", q["insecure"] == "1")
+                          val alpn = q["alpn"]
+                          if (!alpn.isNullOrEmpty()) tls.put("alpn", JSONArray(alpn.split(",")))
+                          val out = JSONObject().put("type", "hysteria2").put("tag", tag)
+                              .put("server", u.host).put("server_port", u.port)
+                              .put("password", URLDecoder.decode(u.rawUserInfo ?: "", "UTF-8"))
+                              .put("tls", tls)
+                          val obfs = q["obfs"]
+                          if (!obfs.isNullOrEmpty()) {
+                              out.put("obfs", JSONObject().put("type", obfs).put("password", q["obfs-password"] ?: ""))
+                          }
+                          out
+                      }
+                      link.startsWith("tuic://") -> {
+                          val u = URI(link)
+                          val q = query(u)
+                          val ui = URLDecoder.decode(u.rawUserInfo ?: "", "UTF-8")
+                          val alpn = q["alpn"]
+                          val alpnList = if (alpn.isNullOrEmpty()) "h3" else alpn
+                          val tls = JSONObject().put("enabled", true)
+                              .put("server_name", q["sni"] ?: u.host)
+                              .put("insecure", q["allow_insecure"] == "1" || q["insecure"] == "1")
+                              .put("alpn", JSONArray(alpnList.split(",")))
+                          JSONObject().put("type", "tuic").put("tag", tag)
+                              .put("server", u.host).put("server_port", u.port)
+                              .put("uuid", ui.substringBefore(":"))
+                              .put("password", ui.substringAfter(":", ""))
+                              .put("congestion_control", q["congestion_control"] ?: "bbr")
+                              .put("udp_relay_mode", q["udp_relay_mode"] ?: "native")
+                              .put("tls", tls)
+                      }
+                      link.startsWith("vmess://") -> {
+                          val j = JSONObject(String(b64(link.removePrefix("vmess://").substringBefore("#"))))
+                          val host = j.getString("add")
+                          val net = j.optString("net", "tcp")
+                          val q = mutableMapOf(
+                              "type" to net,
+                              "host" to j.optString("host"),
+                              "path" to j.optString("path", "/"),
+                              "sni" to j.optString("sni"),
+                              "security" to if (j.optString("tls") == "tls") "tls" else "none",
+                              "serviceName" to j.optString("path")
+                          ).filterValues { it.isNotEmpty() }
+                          JSONObject().put("type", "vmess").put("tag", tag)
+                              .put("server", host).put("server_port", j.get("port").toString().toInt())
+                              .put("uuid", j.getString("id"))
+                              .put("security", j.optString("scy", "auto"))
+                              .put("alter_id", j.optString("aid", "0").toIntOrNull() ?: 0)
+                              .apply {
+                                  tls(q, host)?.let { put("tls", it) }
+                                  transport(q, host)?.let { put("transport", it) }
+                              }
+                      }
+                      link.startsWith("ss://") -> {
+                          var body = link.removePrefix("ss://").substringBefore("#")
+                          body = body.substringBefore("?")
+                          val (userInfo, hostPort) = if (body.contains("@")) {
+                              val ui = body.substringBeforeLast("@")
+                              val dec = if (ui.contains(":")) URLDecoder.decode(ui, "UTF-8") else String(b64(ui))
+                              dec to body.substringAfterLast("@")
+                          } else {
+                              val dec = String(b64(body))
+                              dec.substringBeforeLast("@") to dec.substringAfterLast("@")
+                          }
+                          JSONObject().put("type", "shadowsocks").put("tag", tag)
+                              .put("server", hostPort.substringBeforeLast(":"))
+                              .put("server_port", hostPort.substringAfterLast(":").toInt())
+                              .put("method", userInfo.substringBefore(":"))
+                              .put("password", userInfo.substringAfter(":"))
+                      }
+                      else -> null
+                  }
+              }.getOrNull()
+
+              /** Возвращает причину, почему строка не подойдёт, или null, если строка рабочая. */
+              fun explain(link: String): String? {
+                  if (!link.contains("://")) {
+                      return "Нет протокола (vless://, vmess://, trojan://, ss://, hysteria2:// или tuic://). " +
+                          "Возможно, ключ разорван на несколько строк."
+                  }
+                  val proto = link.substringBefore("://")
+                  if (proto !in SUPPORTED_PROTOCOLS) {
+                      return "Протокол «$proto» не поддерживается. " +
+                          "Поддерживаются vless, vmess, trojan, ss, hysteria2 и tuic."
+                  }
+                  if (proto == "vless" || proto == "trojan" || proto == "hysteria2" || proto == "hy2" || proto == "tuic") {
+                      val u = runCatching { URI(link.replaceFirst("hy2://", "hysteria2://")) }.getOrNull()
+                          ?: return "Ссылка содержит символы, которые нельзя прочитать. Проверьте пробелы и переносы строк."
+                      if (u.host.isNullOrEmpty()) return "В ссылке не указан адрес сервера."
+                      if (u.port == -1) return "В ссылке не указан порт."
+                      if (proto == "vless" || proto == "trojan") {
+                          val type = query(u)["type"] ?: "tcp"
+                          if (type !in SUPPORTED_TRANSPORTS) {
+                              return "Транспорт «$type» не поддерживается (sing-box). " +
+                                  "Нужен ключ с tcp, ws, grpc, http или httpupgrade."
+                          }
+                      }
+                  }
+                  if (toOutbound(link, "x") == null) {
+                      return "Не удалось разобрать параметры ссылки. Возможно, она повреждена."
+                  }
+                  return null
+              }
+
+              /** Текст для окна «Проверить»: что подошло, а что нет и почему. Без содержимого ключей. */
+              fun diagnose(input: String): String {
+                  val lines = input.lines().map { it.trim() }.filter { it.isNotEmpty() }
+                  if (lines.isEmpty()) return "Поле пустое. Вставьте ключ или ссылку на подписку."
+                  val out = StringBuilder()
+                  var good = 0
+                  lines.forEachIndexed { i, line ->
+                      val n = i + 1
+                      if (line.startsWith("http://") || line.startsWith("https://")) {
+                          try {
+                              val (body, _) = download(line)
+                              val keys = parseSubscription(body)
+                              val valid = keys.count { toOutbound(it, "x") != null }
+                              if (valid > 0) {
+                                  good += valid
+                                  out.append("$n. Подписка: рабочих ключей $valid из ${keys.size}\n")
+                              } else {
+                                  out.append("$n. Подписка загружена, но ключей не найдено (${describe(body)}).\n")
+                              }
+                          } catch (e: Exception) {
+                              out.append("$n. Подписка не загрузилась: ${e.message ?: e.javaClass.simpleName}\n")
+                          }
+                      } else {
+                          val problem = explain(line)
+                          if (problem == null) {
+                              good++
+                              val warn = if (line.contains("allowInsecure=1") || line.contains("insecure=1")) {
+                                  " (внимание: сертификат сервера не проверяется, трафик могут подменить)"
+                              } else ""
+                              out.append("$n. OK$warn\n")
+                          } else {
+                              out.append("$n. $problem\n")
+                          }
+                      }
+                  }
+                  val head = if (good > 0) "Рабочих ключей: $good\n\n" else "Рабочих ключей нет.\n\n"
+                  return head + out.toString().trim()
+              }
+
+              private fun addDirectRules(rules: JSONArray, direct: List<String>) {
+                  if (direct.isEmpty()) return
+                  val ipRe = Regex("^\\d{1,3}(\\.\\d{1,3}){3}(/\\d{1,2})?$")
+                  val ips = direct.filter { ipRe.matches(it) || it.contains(":") }
+                  val domains = direct.filter { !(ipRe.matches(it) || it.contains(":")) }
+                  if (domains.isNotEmpty()) {
+                      rules.put(JSONObject().put("domain_suffix", JSONArray(domains)).put("outbound", "direct"))
+                  }
+                  if (ips.isNotEmpty()) {
+                      val cidrs = ips.map { if (it.contains("/")) it else if (it.contains(":")) "$it/128" else "$it/32" }
+                      rules.put(JSONObject().put("ip_cidr", JSONArray(cidrs)).put("outbound", "direct"))
+                  }
+              }
+
+              class Server(val link: String, val name: String, val type: String, val host: String, val port: Int)
+
+              val DNS_NAMES = listOf("Cloudflare", "Google", "AdGuard")
+              val DNS_URLS = listOf(
+                  "https://1.1.1.1/dns-query",
+                  "https://8.8.8.8/dns-query",
+                  "https://94.140.14.14/dns-query"
+              )
+
+              private fun linkName(link: String): String? = runCatching {
+                  if (link.startsWith("vmess://")) {
+                      val ps = JSONObject(String(b64(link.removePrefix("vmess://").substringBefore("#")))).optString("ps")
+                      if (ps.isEmpty()) null else ps
+                  } else {
+                      val frag = URLDecoder.decode(link.substringAfter('#', ""), "UTF-8")
+                      if (frag.isEmpty()) null else frag
+                  }
+              }.getOrNull()
+
+              /** Разбирает ссылки в список серверов для отображения (имя, протокол, адрес). */
+              fun parseServers(links: List<String>): List<Server> = links.distinct().mapNotNull { l ->
+                  val o = toOutbound(l, "x") ?: return@mapNotNull null
+                  val host = o.optString("server")
+                  val port = o.optInt("server_port")
+                  Server(l, linkName(l) ?: "$host:$port", o.optString("type"), host, port)
+              }
+
+              /**
+               * Возвращает JSON-конфиг sing-box или null, если ни один ключ не разобран.
+               * selected == null: автовыбор самого быстрого (urltest), иначе только выбранный сервер.
+               */
+              fun build(
+                  links: List<String>,
+                  selected: String? = null,
+                  dnsUrl: String = DNS_URLS[0],
+                  bypassLan: Boolean = true,
+                  direct: List<String> = emptyList()
+              ): String? {
+                  val pool = if (selected != null) listOf(selected) else links.distinct().take(50)
+                  val outbounds = JSONArray()
+                  val tags = JSONArray()
+                  pool.forEachIndexed { i, l ->
+                      val tag = "server-$i"
+                      toOutbound(l, tag)?.let { outbounds.put(it); tags.put(tag) }
+                  }
+                  if (tags.length() == 0) return null
+
+                  val finalTag = if (selected != null) "server-0" else "auto"
+                  if (selected == null) {
+                      outbounds.put(JSONObject().put("type", "urltest").put("tag", "auto")
+                          .put("outbounds", tags)
+                          .put("url", "https://www.gstatic.com/generate_204")
+                          .put("interval", "3m"))
+                  }
+                  outbounds.put(JSONObject().put("type", "direct").put("tag", "direct"))
+                  outbounds.put(JSONObject().put("type", "dns").put("tag", "dns-out"))
+
+                  val rules = JSONArray()
+                      .put(JSONObject().put("protocol", "dns").put("outbound", "dns-out"))
+                  if (bypassLan) rules.put(JSONObject().put("ip_is_private", true).put("outbound", "direct"))
+                  addDirectRules(rules, direct)
+
+                  val cfg = JSONObject()
+                      .put("log", JSONObject().put("level", "warn"))
+                      .put("dns", JSONObject().put("servers", JSONArray()
+                          .put(JSONObject().put("tag", "remote").put("address", dnsUrl).put("detour", finalTag))
+                          .put(JSONObject().put("tag", "local").put("address", "local").put("detour", "direct")))
+                          .put("rules", JSONArray().put(JSONObject().put("outbound", "any").put("server", "local")))
+                          .put("final", "remote"))
+                      .put("inbounds", JSONArray().put(JSONObject()
+                          .put("type", "tun").put("tag", "tun-in")
+                          .put("address", JSONArray().put("172.19.0.1/30"))
+                          .put("mtu", 1400)
+                          .put("auto_route", true)
+                          .put("stack", "gvisor")
+                          .put("sniff", true)))
+                      .put("outbounds", outbounds)
+                      .put("route", JSONObject()
+                          .put("auto_detect_interface", true)
+                          .put("rules", rules)
+                          .put("final", finalTag))
+                  return cfg.toString()
+              }
+          }
+          SRC_EOF
+          cat > 'app/src/main/java/com/example/simplevpn/MainActivity.kt' <<'SRC_EOF'
+          package com.example.simplevpn
+
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.content.ClipboardManager
+          import android.content.Intent
+          import android.content.res.ColorStateList
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.net.TrafficStats
+          import android.net.VpnService
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.os.Process
+          import android.os.SystemClock
+          import android.text.Editable
+          import android.text.InputType
+          import android.text.TextUtils
+          import android.text.TextWatcher
+          import android.view.Gravity
+          import android.view.View
+          import android.widget.EditText
+          import android.widget.FrameLayout
+          import android.widget.ImageView
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.Switch
+          import android.widget.TextView
+          import android.widget.Toast
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.io.File
+          import java.net.InetSocketAddress
+          import java.net.Socket
+          import java.net.URI
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+          import java.util.concurrent.Executors
+          import java.util.concurrent.atomic.AtomicInteger
+
+          /** Цветовая тема. Выбирается в настройках, применяется после перезапуска экрана. */
+          class Theme(
+              val name: String, val bg: Int, val card: Int, val cardAlt: Int,
+              val accent: Int, val accentLight: Int, val off: Int, val busy: Int,
+              val textMain: Int, val textDim: Int
+          )
+
+          object Themes {
+              private fun c(s: String) = Color.parseColor(s)
+
+              val list = listOf(
+                  Theme("Фиолетовая", c("#0B0814"), c("#171129"), c("#211A3B"), c("#8B5CF6"), c("#C4B5FD"), c("#2A2145"), c("#5B4B9A"), c("#F3EEFF"), c("#A89CC4")),
+                  Theme("Океан", c("#060F1A"), c("#0F2236"), c("#18304A"), c("#22D3EE"), c("#A5F3FC"), c("#1A3A55"), c("#2D5F7A"), c("#EAF8FF"), c("#9CBDD1")),
+                  Theme("Закат", c("#14080A"), c("#261218"), c("#341A22"), c("#FB7185"), c("#FECDD3"), c("#3D212A"), c("#7A3B4A"), c("#FFF1F2"), c("#D2A7AF")),
+                  Theme("Мята", c("#07140F"), c("#102B21"), c("#17392C"), c("#34D399"), c("#A7F3D0"), c("#1C4134"), c("#2F6B55"), c("#ECFDF5"), c("#A3CDBB"))
+              )
+          }
+
+          class MainActivity : Activity() {
+
+              private val prefs by lazy { getSharedPreferences("vpn", MODE_PRIVATE) }
+
+              // Имя appTheme выбрано специально: theme конфликтует с системным методом Activity.getTheme()
+              private val appTheme: Theme
+                  get() = Themes.list[prefs.getInt("theme", 0).coerceIn(0, Themes.list.size - 1)]
+
+              private val bg: Int get() = appTheme.bg
+              private val card: Int get() = appTheme.card
+              private val cardAlt: Int get() = appTheme.cardAlt
+              private val accent: Int get() = appTheme.accent
+              private val accentLight: Int get() = appTheme.accentLight
+              private val offColor: Int get() = appTheme.off
+              private val busyColor: Int get() = appTheme.busy
+              private val textMain: Int get() = appTheme.textMain
+              private val textDim: Int get() = appTheme.textDim
+              private val red = Color.parseColor("#F87171")
+              private val amber = Color.parseColor("#FBBF24")
+
+              private val handler = Handler(Looper.getMainLooper())
+              private val dateFmt by lazy { SimpleDateFormat("dd.MM.yyyy", Locale("ru")) }
+              private val timeFmt by lazy { SimpleDateFormat("dd.MM HH:mm", Locale("ru")) }
+
+              private lateinit var input: EditText
+              private lateinit var core: TextView
+              private lateinit var ring: FrameLayout
+              private lateinit var ringHolder: LinearLayout
+              private lateinit var logo: ImageView
+              private lateinit var glow: View
+              private lateinit var status: TextView
+              private lateinit var statsRow: LinearLayout
+              private lateinit var downView: TextView
+              private lateinit var upView: TextView
+              private lateinit var timeView: TextView
+              private lateinit var subList: LinearLayout
+              private lateinit var subEmpty: TextView
+              private lateinit var serverList: LinearLayout
+              private lateinit var emptyHint: TextView
+              private lateinit var appsSub: TextView
+              private lateinit var dnsSub: TextView
+              private lateinit var themeSub: TextView
+              private lateinit var directSub: TextView
+
+              private var servers: List<ConfigBuilder.Server> = emptyList()
+              private val pings = HashMap<String, Int>()
+              private val pingViews = HashMap<String, TextView>()
+
+              private var connectedAt = 0L
+              private var lastRx = 0L
+              private var lastTx = 0L
+
+              // ---- помощники ----
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              private fun rounded(color: Int, radius: Int, strokeColor: Int = 0, strokeDp: Int = 0) =
+                  GradientDrawable().apply {
+                      cornerRadius = dp(radius).toFloat()
+                      setColor(color)
+                      if (strokeDp > 0) setStroke(dp(strokeDp), strokeColor)
+                  }
+
+              private fun lp(w: Int, h: Int, l: Int = 0, t: Int = 0, r: Int = 0, b: Int = 0) =
+                  LinearLayout.LayoutParams(w, h).apply { setMargins(dp(l), dp(t), dp(r), dp(b)) }
+
+              private fun label(text: String, size: Float, color: Int, bold: Boolean = false) =
+                  TextView(this).apply {
+                      this.text = text
+                      textSize = size
+                      setTextColor(color)
+                      if (bold) typeface = Typeface.DEFAULT_BOLD
+                  }
+
+              private fun cardView() = LinearLayout(this).apply {
+                  orientation = LinearLayout.VERTICAL
+                  background = rounded(card, 20)
+                  setPadding(dp(16), dp(16), dp(16), dp(16))
+              }
+
+              /** Текстовая кнопка с крупной областью нажатия (не менее 40 dp по высоте). */
+              private fun action(text: String, onClick: () -> Unit) = TextView(this).apply {
+                  this.text = text
+                  textSize = 12.5f
+                  typeface = Typeface.DEFAULT_BOLD
+                  setTextColor(accentLight)
+                  gravity = Gravity.CENTER
+                  minHeight = dp(40)
+                  setPadding(dp(12), dp(8), dp(12), dp(8))
+                  setOnClickListener { onClick() }
+              }
+
+              /** Кнопка-пилюля для главных действий (ДОБАВИТЬ, СОХРАНИТЬ). */
+              private fun pill(text: String, onClick: () -> Unit) = TextView(this).apply {
+                  this.text = text
+                  textSize = 12f
+                  typeface = Typeface.DEFAULT_BOLD
+                  setTextColor(accentLight)
+                  gravity = Gravity.CENTER
+                  minHeight = dp(36)
+                  background = rounded((accent and 0x00FFFFFF) or 0x33000000, 18)
+                  setPadding(dp(14), dp(6), dp(14), dp(6))
+                  setOnClickListener { onClick() }
+              }
+
+              private fun fmt(b: Long): String = when {
+                  b < 1024 -> "$b Б"
+                  b < 1024L * 1024 -> String.format("%.1f КБ", b / 1024.0)
+                  b < 1024L * 1024 * 1024 -> String.format("%.1f МБ", b / 1048576.0)
+                  else -> String.format("%.2f ГБ", b / 1073741824.0)
+              }
+
+              // ---- хранилище ссылок ----
+              private fun cachedLinks(): List<String> =
+                  (prefs.getString("links", "") ?: "").lines().map { it.trim() }.filter { it.isNotEmpty() }
+
+              private fun saveLinks(links: List<String>) {
+                  prefs.edit().putString("links", links.joinToString("\n")).apply()
+              }
+
+              private fun selectedLink(): String = prefs.getString("selected", "") ?: ""
+
+              /** Скрытые пользователем серверы (удалённые из списка). */
+              private fun hiddenSet(): Set<String> = prefs.getStringSet("hidden", emptySet()) ?: emptySet()
+
+              /** Свои названия серверов: ссылка -> название. */
+              private fun customNames(): JSONObject =
+                  runCatching { JSONObject(prefs.getString("names", "{}") ?: "{}") }.getOrDefault(JSONObject())
+
+              private fun activeLinks(links: List<String>): List<String> {
+                  val hidden = hiddenSet()
+                  return links.filter { !hidden.contains(it) }
+              }
+
+              /** Список серверов для экрана: без скрытых, с учётом своих названий. */
+              private fun loadServers(): List<ConfigBuilder.Server> {
+                  val names = customNames()
+                  return ConfigBuilder.parseServers(activeLinks(cachedLinks())).map { s ->
+                      val custom = names.optString(s.link, "")
+                      if (custom.isNotEmpty()) ConfigBuilder.Server(s.link, custom, s.type, s.host, s.port) else s
+                  }
+              }
+
+              // ---- подписки ----
+              private fun subs(): MutableList<JSONObject> {
+                  val arr = runCatching { JSONArray(prefs.getString("subs", "[]") ?: "[]") }.getOrDefault(JSONArray())
+                  return MutableList(arr.length()) { arr.getJSONObject(it) }
+              }
+
+              private fun saveSubs(list: List<JSONObject>) {
+                  val arr = JSONArray()
+                  list.forEach { arr.put(it) }
+                  prefs.edit().putString("subs", arr.toString()).apply()
+              }
+
+              private fun cachedSub(id: String): List<String> =
+                  (prefs.getString("sl_$id", "") ?: "").lines().filter { it.isNotBlank() }
+
+              /** Загружает подписку и кладёт результат в кеш. Если не загрузилась, старый кеш остаётся. */
+              private fun fetchSub(s: JSONObject): Boolean {
+                  val id = s.getString("id")
+                  val url = s.getString("url")
+                  val links = ConfigBuilder.collectLinks(url)
+                  val info = ConfigBuilder.subInfo[url] ?: ""
+                  val ok = links.isNotEmpty()
+                  val e = prefs.edit()
+                  if (ok) {
+                      e.putString("sl_$id", links.joinToString("\n"))
+                      e.putLong("st_$id", System.currentTimeMillis())
+                  }
+                  e.putString("si_$id", info).apply()
+                  return ok
+              }
+
+              /** Список ссылок = ключи из поля ввода + ключи всех подписок (из кеша). */
+              private fun rebuildLinks() {
+                  val all = LinkedHashSet<String>()
+                  (prefs.getString("ml", "") ?: "").lines().filter { it.isNotBlank() }.forEach { all += it.trim() }
+                  for (s in subs()) all += cachedSub(s.getString("id"))
+                  saveLinks(all.toList())
+              }
+
+              /** Разбирает поле ввода: ключи запоминаются, https-ссылки раскрываются в ключи. */
+              private fun syncFromInput(text: String) {
+                  val lines = text.lines().map { it.trim() }.filter { it.isNotEmpty() }
+                  val manual = mutableListOf<String>()
+                  for (l in lines) {
+                      if (l.startsWith("http://") || l.startsWith("https://")) manual += ConfigBuilder.collectLinks(l)
+                      else manual += l
+                  }
+                  prefs.edit().putString("ml", manual.joinToString("\n")).apply()
+                  for (s in subs()) fetchSub(s)
+                  rebuildLinks()
+              }
+
+              private fun describeInfo(raw: String): String {
+                  val info = ConfigBuilder.parseUserInfo(raw)
+                  if (info.isEmpty()) return "лимиты не переданы"
+                  val used = (info["upload"] ?: 0L) + (info["download"] ?: 0L)
+                  val total = info["total"] ?: 0L
+                  val expire = info["expire"] ?: 0L
+                  val now = System.currentTimeMillis()
+                  val sb = StringBuilder("трафик ").append(fmt(used))
+                  sb.append(if (total > 0) " из " + fmt(total) else " (лимита нет)")
+                  if (total > 0 && used >= total) sb.append(", лимит исчерпан")
+                  sb.append(", ")
+                  sb.append(
+                      when {
+                          expire <= 0 -> "срок бессрочный"
+                          expire * 1000 < now -> "срок истёк " + dateFmt.format(Date(expire * 1000))
+                          else -> "до " + dateFmt.format(Date(expire * 1000))
+                      }
+                  )
+                  return sb.toString()
+              }
+
+              private fun renderSubs() {
+                  subList.removeAllViews()
+                  val list = subs()
+                  subEmpty.visibility = if (list.isEmpty()) View.VISIBLE else View.GONE
+                  for (s in list) {
+                      val id = s.getString("id")
+                      val name = s.optString("name", "Подписка")
+                      val info = prefs.getString("si_$id", "") ?: ""
+                      val updated = prefs.getLong("st_$id", 0L)
+                      val text = StringBuilder(if (info.isEmpty()) "лимиты не переданы" else describeInfo(info))
+                      if (updated > 0) text.append("\nобновлено ").append(timeFmt.format(Date(updated)))
+                      val row = LinearLayout(this).apply {
+                          orientation = LinearLayout.HORIZONTAL
+                          gravity = Gravity.CENTER_VERTICAL
+                          background = rounded(cardAlt, 16)
+                          setPadding(dp(14), dp(12), dp(14), dp(12))
+                          setOnClickListener { refreshOne(s) }
+                          setOnLongClickListener { subMenu(s); true }
+                      }
+                      val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                      col.addView(label(name, 15f, textMain, true))
+                      col.addView(label(text.toString(), 12f, textDim).apply { setPadding(0, dp(2), 0, 0) })
+                      row.addView(col, LinearLayout.LayoutParams(0, -2, 1f))
+                      subList.addView(row, lp(-1, -2, b = 8))
+                  }
+              }
+
+              private fun refreshOne(s: JSONObject) {
+                  status.text = "Обновляю подписку…"
+                  status.setTextColor(accentLight)
+                  Thread {
+                      val ok = fetchSub(s)
+                      rebuildLinks()
+                      runOnUiThread {
+                          if (!ok) Toast.makeText(this, ConfigBuilder.lastDebug, Toast.LENGTH_LONG).show()
+                          renderAll()
+                          render()
+                      }
+                  }.start()
+              }
+
+              private fun subMenu(s: JSONObject) {
+                  AlertDialog.Builder(this, AlertDialog.THEME_DEVICE_DEFAULT_DARK)
+                      .setTitle(s.optString("name", "Подписка"))
+                      .setItems(arrayOf<CharSequence>("Переименовать", "Удалить")) { _, which ->
+                          if (which == 0) renameSub(s) else deleteSub(s)
+                      }
+                      .show()
+              }
+
+              private fun renameSub(s: JSONObject) {
+                  val edit = EditText(this).apply {
+                      setText(s.optString("name"))
+                      setSingleLine(true)
+                      setPadding(dp(20), dp(12), dp(20), dp(12))
+                  }
+                  AlertDialog.Builder(this, AlertDialog.THEME_DEVICE_DEFAULT_DARK)
+                      .setTitle("Название подписки")
+                      .setView(edit)
+                      .setPositiveButton("Сохранить") { _, _ ->
+                          val id = s.getString("id")
+                          val list = subs()
+                          list.find { it.getString("id") == id }
+                              ?.put("name", edit.text.toString().trim().ifEmpty { "Подписка" })
+                          saveSubs(list)
+                          renderSubs()
+                      }
+                      .setNegativeButton("Отмена", null)
+                      .show()
+              }
+
+              private fun deleteSub(s: JSONObject) {
+                  AlertDialog.Builder(this, AlertDialog.THEME_DEVICE_DEFAULT_DARK)
+                      .setTitle("Удалить подписку?")
+                      .setMessage(s.optString("name", ""))
+                      .setPositiveButton("Удалить") { _, _ ->
+                          val id = s.getString("id")
+                          saveSubs(subs().filter { it.getString("id") != id })
+                          prefs.edit().remove("sl_$id").remove("si_$id").remove("st_$id").apply()
+                          rebuildLinks()
+                          renderAll()
+                      }
+                      .setNegativeButton("Отмена", null)
+                      .show()
+              }
+
+              private fun addSub() {
+                  val box = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(20), dp(12), dp(20), dp(4))
+                  }
+                  val nameEdit = EditText(this).apply {
+                      hint = "Название (необязательно)"
+                      setSingleLine(true)
+                  }
+                  val urlEdit = EditText(this).apply {
+                      hint = "https://..."
+                      setSingleLine(true)
+                      inputType = InputType.TYPE_TEXT_VARIATION_URI
+                  }
+                  box.addView(nameEdit)
+                  box.addView(urlEdit)
+                  AlertDialog.Builder(this, AlertDialog.THEME_DEVICE_DEFAULT_DARK)
+                      .setTitle("Новая подписка")
+                      .setView(box)
+                      .setPositiveButton("Добавить") { _, _ ->
+                          val url = urlEdit.text.toString().trim()
+                          if (!url.startsWith("https://")) {
+                              Toast.makeText(this, "Ссылка должна начинаться с https://", Toast.LENGTH_LONG).show()
+                              return@setPositiveButton
+                          }
+                          val name = nameEdit.text.toString().trim().ifEmpty {
+                              runCatching { URI(url).host }.getOrNull() ?: "Подписка"
+                          }
+                          val s = JSONObject()
+                              .put("id", System.currentTimeMillis().toString())
+                              .put("name", name)
+                              .put("url", url)
+                          saveSubs(subs() + s)
+                          status.text = "Загружаю подписку…"
+                          status.setTextColor(accentLight)
+                          Thread {
+                              val ok = fetchSub(s)
+                              rebuildLinks()
+                              runOnUiThread {
+                                  if (!ok) Toast.makeText(this, ConfigBuilder.lastDebug, Toast.LENGTH_LONG).show()
+                                  renderAll()
+                                  render()
+                                  if (servers.isNotEmpty()) pingAll()
+                              }
+                          }.start()
+                      }
+                      .setNegativeButton("Отмена", null)
+                      .show()
+              }
+
+              // ---- тема ----
+              private fun pickTheme() {
+                  val names = Themes.list.map { it.name }.toTypedArray()
+                  AlertDialog.Builder(this, AlertDialog.THEME_DEVICE_DEFAULT_DARK)
+                      .setTitle("Тема оформления")
+                      .setSingleChoiceItems(names, prefs.getInt("theme", 0)) { d, which ->
+                          prefs.edit().putInt("theme", which).apply()
+                          d.dismiss()
+                          recreate()
+                      }
+                      .show()
+              }
+
+              // ---- UI ----
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  window.statusBarColor = bg
+                  window.navigationBarColor = bg
+
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(18), dp(24), dp(18), dp(28))
+                  }
+
+                  // шапка: логотип + название (логотип двигается при прокрутке)
+                  logo = ImageView(this).apply { setImageResource(R.mipmap.ic_launcher) }
+                  val header = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                  }
+                  header.addView(logo, lp(dp(40), dp(40), r = 12))
+                  header.addView(label("Zuno", 22f, textMain, true))
+                  root.addView(header, lp(-1, -2, b = 8))
+
+                  // кнопка подключения: круг без перекрытия текста
+                  ring = FrameLayout(this)
+                  core = TextView(this).apply {
+                      textSize = 14f
+                      typeface = Typeface.DEFAULT_BOLD
+                      setTextColor(Color.WHITE)
+                      gravity = Gravity.CENTER
+                      letterSpacing = 0.08f
+                      setOnClickListener { onButton() }
+                  }
+                  ring.addView(core, FrameLayout.LayoutParams(dp(150), dp(150), Gravity.CENTER))
+                  ringHolder = LinearLayout(this).apply { gravity = Gravity.CENTER }
+                  ringHolder.addView(ring, LinearLayout.LayoutParams(dp(184), dp(184)))
+                  root.addView(ringHolder, lp(-1, -2, t = 4, b = 0))
+
+                  status = TextView(this).apply {
+                      textSize = 14f
+                      gravity = Gravity.CENTER
+                      setPadding(dp(8), dp(4), dp(8), dp(12))
+                  }
+                  root.addView(status, lp(-1, -2))
+
+                  // скорость и время
+                  statsRow = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      background = rounded(card, 16)
+                      setPadding(dp(8), dp(12), dp(8), dp(12))
+                      visibility = View.GONE
+                  }
+                  downView = label("↓ —", 13.5f, textMain, true).apply { gravity = Gravity.CENTER }
+                  upView = label("↑ —", 13.5f, textMain, true).apply { gravity = Gravity.CENTER }
+                  timeView = label("00:00:00", 13.5f, accentLight, true).apply { gravity = Gravity.CENTER }
+                  statsRow.addView(downView, LinearLayout.LayoutParams(0, -2, 1f))
+                  statsRow.addView(upView, LinearLayout.LayoutParams(0, -2, 1f))
+                  statsRow.addView(timeView, LinearLayout.LayoutParams(0, -2, 1f))
+                  root.addView(statsRow, lp(-1, -2, b = 12))
+
+                  // подписки
+                  val subsCard = cardView()
+                  val subHead = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                  }
+                  subHead.addView(label("Подписки", 16f, textMain, true), LinearLayout.LayoutParams(0, -2, 1f))
+                  subHead.addView(pill("ДОБАВИТЬ") { addSub() })
+                  subsCard.addView(subHead, lp(-1, -2, b = 10))
+                  subList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  subsCard.addView(subList, lp(-1, -2))
+                  subEmpty = label("Добавьте подписку кнопкой ДОБАВИТЬ. Нажатие обновляет, удержание открывает меню.", 13f, textDim)
+                  subsCard.addView(subEmpty, lp(-1, -2))
+                  root.addView(subsCard, lp(-1, -2, b = 12))
+
+                  // серверы
+                  val serversCard = cardView()
+                  val sHead = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                  }
+                  sHead.addView(label("Серверы", 16f, textMain, true), LinearLayout.LayoutParams(0, -2, 1f))
+                  sHead.addView(action("ПИНГ") { pingAll() })
+                  sHead.addView(action("ОБНОВИТЬ") { refreshAll() })
+                  serversCard.addView(sHead, lp(-1, -2, b = 6))
+                  serverList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  serversCard.addView(serverList, lp(-1, -2))
+                  emptyHint = label("Добавьте подписку или вставьте ключи ниже и нажмите «Сохранить»", 13f, textDim)
+                  serversCard.addView(emptyHint, lp(-1, -2))
+                  root.addView(serversCard, lp(-1, -2, b = 12))
+
+                  // ключи
+                  val keysCard = cardView()
+                  keysCard.addView(label("Ключи", 16f, textMain, true), lp(-1, -2, b = 8))
+                  input = EditText(this).apply {
+                      background = rounded(cardAlt, 14)
+                      inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                          InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                      minLines = 4
+                      maxLines = 7
+                      gravity = Gravity.TOP or Gravity.START
+                      typeface = Typeface.MONOSPACE
+                      textSize = 12.5f
+                      setTextColor(textMain)
+                      setHintTextColor(textDim)
+                      setPadding(dp(12), dp(10), dp(12), dp(10))
+                      hint = "vless://…\nvmess://…\nhttps://example.com/sub"
+                      setText(prefs.getString("input", ""))
+                  }
+                  // любое изменение текста сразу сохраняется, чтобы не потерять вставленное
+                  input.addTextChangedListener(object : TextWatcher {
+                      override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                      override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                      override fun afterTextChanged(s: Editable?) {
+                          prefs.edit().putString("input", s?.toString() ?: "").apply()
+                      }
+                  })
+                  keysCard.addView(input, lp(-1, -2))
+
+                  val btnRow = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.END or Gravity.CENTER_VERTICAL
+                  }
+                  btnRow.addView(action("ПРОВЕРИТЬ") { checkKeys() })
+                  btnRow.addView(action("ВСТАВИТЬ") { pasteFromClipboard() })
+                  btnRow.addView(pill("СОХРАНИТЬ") { refreshAll(unhide = true) })
+                  keysCard.addView(btnRow, lp(-1, -2, t = 8))
+                  root.addView(keysCard, lp(-1, -2, b = 12))
+
+                  // настройки
+                  val setCard = cardView()
+                  setCard.addView(label("Настройки", 16f, textMain, true), lp(-1, -2, b = 4))
+
+                  appsSub = label("", 12.5f, textDim)
+                  setCard.addView(row("Приложения вне VPN", appsSub, null) { pickApps() })
+
+                  val lanSub = label("Принтеры, роутер, умный дом идут напрямую", 12.5f, textDim)
+                  val states = arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf())
+                  val sw = Switch(this).apply {
+                      isChecked = prefs.getBoolean("bypass_lan", true)
+                      thumbTintList = ColorStateList(states, intArrayOf(accentLight, Color.parseColor("#6B6283")))
+                      trackTintList = ColorStateList(states, intArrayOf(Color.parseColor("#5B3FB5"), Color.parseColor("#2A2342")))
+                      setOnCheckedChangeListener { _, v -> prefs.edit().putBoolean("bypass_lan", v).apply() }
+                  }
+                  setCard.addView(row("Не проксировать локальную сеть", lanSub, sw, null))
+
+                  dnsSub = label("", 12.5f, textDim)
+                  directSub = label("", 12.5f, textDim)
+                  setCard.addView(row("DNS", dnsSub, null) { pickDns() })
+                  setCard.addView(row("Напрямую: домены и IP", directSub, null) { pickDirect() })
+
+                  themeSub = label("", 12.5f, textDim)
+                  setCard.addView(row("Тема оформления", themeSub, null) { pickTheme() })
+                  root.addView(setCard, lp(-1, -2, b = 12))
+
+                  root.addView(label("Zuno · ядро sing-box\nvless · vmess · trojan · ss · hysteria2 · tuic", 12f, textDim).apply {
+                      gravity = Gravity.CENTER
+                  }, lp(-1, -2, t = 4))
+
+                  // фон: мягкое свечение за кнопкой, не закрывает экран; двигается с разной скоростью при прокрутке
+                  val frame = FrameLayout(this).apply { setBackgroundColor(bg) }
+                  glow = View(this).apply {
+                      background = GradientDrawable().apply {
+                          shape = GradientDrawable.OVAL
+                          setColor((accent and 0x00FFFFFF) or 0x1F000000)
+                      }
+                  }
+                  frame.addView(glow, FrameLayout.LayoutParams(dp(260), dp(260), Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
+                      topMargin = dp(40)
+                  })
+                  val scroll = ScrollView(this).apply {
+                      setBackgroundColor(Color.TRANSPARENT)
+                      isFillViewport = true
+                      addView(root)
+                  }
+                  // параллакс: логотип, кнопка и свечение двигаются с разной скоростью относительно прокрутки
+                  scroll.setOnScrollChangeListener { _, _, y, _, _ ->
+                      logo.translationY = y * 0.3f
+                      ringHolder.translationY = y * 0.12f
+                      glow.translationY = y * 0.4f
+                  }
+                  frame.addView(scroll, FrameLayout.LayoutParams(-1, -1))
+                  setContentView(frame)
+
+                  servers = loadServers()
+                  renderAll()
+                  refreshSettings()
+                  if (android.os.Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 2)
+                  autoRefreshSubs()
+                  VpnState.listener = { runOnUiThread { render() } }
+                  render()
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  handler.post(ticker)
+              }
+
+              override fun onPause() {
+                  handler.removeCallbacks(ticker)
+                  super.onPause()
+              }
+
+              override fun onDestroy() {
+                  VpnState.listener = null
+                  super.onDestroy()
+              }
+
+              private fun row(title: String, sub: TextView, trailing: View?, onClick: (() -> Unit)?): LinearLayout {
+                  val r = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                      minimumHeight = dp(52)
+                      setPadding(0, dp(8), 0, dp(8))
+                  }
+                  val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  col.addView(label(title, 15f, textMain))
+                  col.addView(sub)
+                  r.addView(col, LinearLayout.LayoutParams(0, -2, 1f))
+                  if (trailing != null) r.addView(trailing)
+                  if (onClick != null) r.setOnClickListener { onClick() }
+                  return r
+              }
+
+              // ---- состояние кнопки ----
+              private fun render(busy: String? = null) {
+                  val running = VpnState.running && busy == null
+                  val fill: GradientDrawable = if (running) {
+                      GradientDrawable(
+                          GradientDrawable.Orientation.TL_BR,
+                          intArrayOf(Color.parseColor("#A78BFA"), Color.parseColor("#6D28D9"))
+                      ).apply { shape = GradientDrawable.OVAL }
+                  } else {
+                      GradientDrawable().apply {
+                          shape = GradientDrawable.OVAL
+                          setColor(if (busy != null) busyColor else offColor)
+                      }
+                  }
+                  core.background = fill
+                  val ringBase = if (running) accent else if (busy != null) busyColor else offColor
+                  ring.background = GradientDrawable().apply {
+                      shape = GradientDrawable.OVAL
+                      setColor(Color.TRANSPARENT)
+                      setStroke(dp(2), (ringBase and 0x00FFFFFF) or 0x80000000.toInt())
+                  }
+                  core.text = when {
+                      busy != null -> "…"
+                      VpnState.running -> "ОТКЛЮЧИТЬ"
+                      else -> "ПОДКЛЮЧИТЬ"
+                  }
+                  core.isEnabled = busy == null
+
+                  val err = VpnState.error
+                  when {
+                      busy != null -> { status.text = busy; status.setTextColor(accentLight) }
+                      err != null -> { status.text = "Ошибка: $err"; status.setTextColor(red) }
+                      VpnState.running -> { status.text = "Подключено"; status.setTextColor(accentLight) }
+                      else -> { status.text = "Не подключено"; status.setTextColor(textDim) }
+                  }
+                  statsRow.visibility = if (running) View.VISIBLE else View.GONE
+                  if (!VpnState.running) connectedAt = 0L
+              }
+
+              // ---- скорость и время ----
+              private val ticker = object : Runnable {
+                  override fun run() {
+                      tick()
+                      handler.postDelayed(this, 1000)
+                  }
+              }
+
+              private fun tick() {
+                  if (!VpnState.running) { connectedAt = 0L; return }
+                  val uid = Process.myUid()
+                  val rx = TrafficStats.getUidRxBytes(uid)
+                  val tx = TrafficStats.getUidTxBytes(uid)
+                  if (connectedAt == 0L) {
+                      connectedAt = SystemClock.elapsedRealtime()
+                      lastRx = rx
+                      lastTx = tx
+                  }
+                  if (rx >= 0 && tx >= 0) {
+                      downView.text = "↓ " + fmt((rx - lastRx).coerceAtLeast(0)) + "/с"
+                      upView.text = "↑ " + fmt((tx - lastTx).coerceAtLeast(0)) + "/с"
+                      lastRx = rx
+                      lastTx = tx
+                  }
+                  val sec = (SystemClock.elapsedRealtime() - connectedAt) / 1000
+                  timeView.text = String.format("%02d:%02d:%02d", sec / 3600, sec % 3600 / 60, sec % 60)
+              }
+
+              /** Обновляет все блоки экрана из сохранённых данных. */
+              private fun renderAll() {
+                  servers = loadServers()
+                  renderSubs()
+                  renderServers()
+                  themeSub.text = appTheme.name
+              }
+
+              // ---- список серверов ----
+              private fun renderServers() {
+                  serverList.removeAllViews()
+                  pingViews.clear()
+                  emptyHint.visibility = if (servers.isEmpty()) View.VISIBLE else View.GONE
+                  if (servers.isEmpty()) return
+                  val sel = selectedLink()
+                  serverList.addView(serverRow("Авто", "самый быстрый из списка", null, sel.isEmpty()) { select("") })
+                  for (s in servers.take(60)) {
+                      serverList.addView(serverRow(s.name, s.type, s, sel == s.link) { select(s.link) })
+                  }
+                  if (servers.size > 60) {
+                      serverList.addView(label("и ещё ${servers.size - 60}…", 12f, textDim), lp(-1, -2, t = 4))
+                  }
+              }
+
+              private fun serverRow(
+                  name: String,
+                  sub: String,
+                  server: ConfigBuilder.Server?,
+                  selected: Boolean,
+                  onClick: () -> Unit
+              ): LinearLayout {
+                  val r = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                      background = if (selected) rounded(cardAlt, 16, accent, 2) else rounded(cardAlt, 16)
+                      minimumHeight = dp(60)
+                      setPadding(dp(14), dp(10), dp(14), dp(10))
+                      setOnClickListener { onClick() }
+                  }
+                  val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  col.addView(label(name, 15f, textMain, selected).apply {
+                      maxLines = 1
+                      ellipsize = TextUtils.TruncateAt.END
+                  })
+                  col.addView(label(sub, 12f, textDim).apply { setPadding(0, dp(2), 0, 0) })
+                  r.addView(col, LinearLayout.LayoutParams(0, -2, 1f))
+                  if (server != null) {
+                      val pv = label("", 13f, textDim, true).apply {
+                          gravity = Gravity.END
+                          minWidth = dp(64)
+                      }
+                      pings[server.link]?.let { setPingText(pv, it) }
+                      pingViews[server.link] = pv
+                      r.addView(pv)
+                      // долгое нажатие: переименовать, изменить ссылку, удалить
+                      r.setOnLongClickListener { showServerMenu(server); true }
+                  }
+                  r.layoutParams = lp(-1, -2, b = 8)
+                  return r
+              }
+
+              private fun setPingText(v: TextView, ms: Int) {
+                  when {
+                      ms < 0 -> { v.text = "—"; v.setTextColor(red) }
+                      ms < 300 -> { v.text = "$ms мс"; v.setTextColor(accentLight) }
+                      else -> { v.text = "$ms мс"; v.setTextColor(amber) }
+                  }
+              }
+
+              private fun select(link: String) {
+                  prefs.edit().putString("selected", link).apply()
+                  renderServers()
+                  if (VpnState.running) {
+                      Toast.makeText(this, "Применится при следующем подключении", Toast.LENGTH_SHORT).show()
+                  }
+              }
+
+              private fun showServerMenu(s: ConfigBuilder.Server) {
+                  AlertDialog.Builder(this, AlertDialog.THEME_DEVICE_DEFAULT_DARK)
+                      .setTitle(s.name)
+                      .setItems(arrayOf<CharSequence>("Переименовать", "Изменить ссылку", "Удалить")) { _, which ->
+                          when (which) {
+                              0 -> renameServer(s)
+                              1 -> editServerLink(s)
+                              2 -> deleteServer(s)
+                          }
+                      }
+                      .show()
+              }
+
+              private fun renameServer(s: ConfigBuilder.Server) {
+                  val edit = EditText(this).apply {
+                      setText(s.name)
+                      setSingleLine(true)
+                      setPadding(dp(20), dp(12), dp(20), dp(12))
+                  }
+                  AlertDialog.Builder(this, AlertDialog.THEME_DEVICE_DEFAULT_DARK)
+                      .setTitle("Название сервера")
+                      .setView(edit)
+                      .setPositiveButton("Сохранить") { _, _ ->
+                          val name = edit.text.toString().trim()
+                          val names = customNames()
+                          if (name.isEmpty()) names.remove(s.link) else names.put(s.link, name)
+                          prefs.edit().putString("names", names.toString()).apply()
+                          renderAll()
+                      }
+                      .setNegativeButton("Отмена", null)
+                      .show()
+              }
+
+              private fun editServerLink(s: ConfigBuilder.Server) {
+                  val edit = EditText(this).apply {
+                      setText(s.link)
+                      typeface = Typeface.MONOSPACE
+                      textSize = 12f
+                      minLines = 3
+                      gravity = Gravity.TOP or Gravity.START
+                      setPadding(dp(20), dp(12), dp(20), dp(12))
+                  }
+                  AlertDialog.Builder(this, AlertDialog.THEME_DEVICE_DEFAULT_DARK)
+                      .setTitle("Изменить ссылку")
+                      .setView(edit)
+                      .setPositiveButton("Сохранить") { _, _ ->
+                          val newLink = edit.text.toString().trim()
+                          val problem = ConfigBuilder.explain(newLink)
+                          if (problem != null) {
+                              Toast.makeText(this, problem, Toast.LENGTH_LONG).show()
+                              return@setPositiveButton
+                          }
+                          // ссылка меняется в поле ввода и в списке ручных ключей
+                          val ml = (prefs.getString("ml", "") ?: "").lines().map { if (it.trim() == s.link) newLink else it }
+                          prefs.edit().putString("ml", ml.joinToString("\n")).apply()
+                          val text = (prefs.getString("input", "") ?: "").replace(s.link, newLink)
+                          prefs.edit().putString("input", text).apply()
+                          input.setText(text)
+                          val names = customNames()
+                          if (names.has(s.link)) {
+                              val custom = names.optString(s.link, "")
+                              names.remove(s.link)
+                              names.put(newLink, custom)
+                              prefs.edit().putString("names", names.toString()).apply()
+                          }
+                          rebuildLinks()
+                          renderAll()
+                      }
+                      .setNegativeButton("Отмена", null)
+                      .show()
+              }
+
+              private fun deleteServer(s: ConfigBuilder.Server) {
+                  AlertDialog.Builder(this, AlertDialog.THEME_DEVICE_DEFAULT_DARK)
+                      .setTitle("Удалить сервер?")
+                      .setMessage(s.name)
+                      .setPositiveButton("Удалить") { _, _ ->
+                          prefs.edit().putStringSet("hidden", hiddenSet() + s.link).apply()
+                          if (selectedLink() == s.link) prefs.edit().putString("selected", "").apply()
+                          renderAll()
+                      }
+                      .setNegativeButton("Отмена", null)
+                      .show()
+              }
+
+              private fun tcpPing(host: String, port: Int): Int = try {
+                  val t = System.nanoTime()
+                  Socket().use { it.connect(InetSocketAddress(host, port), 3000) }
+                  ((System.nanoTime() - t) / 1_000_000).toInt()
+              } catch (e: Exception) {
+                  -1
+              }
+
+              private fun pingAll() {
+                  val list = servers.take(60)
+                  if (list.isEmpty()) return
+                  pings.clear()
+                  for (v in pingViews.values) { v.text = "…"; v.setTextColor(textDim) }
+                  val pool = Executors.newFixedThreadPool(12)
+                  val remaining = AtomicInteger(list.size)
+                  for (s in list) {
+                      pool.execute {
+                          val ms = tcpPing(s.host, s.port)
+                          runOnUiThread {
+                              pings[s.link] = ms
+                              pingViews[s.link]?.let { setPingText(it, ms) }
+                              if (remaining.decrementAndGet() == 0) {
+                                  servers = servers.sortedBy { sv ->
+                                      val p = pings[sv.link] ?: -1
+                                      if (p >= 0) p else Int.MAX_VALUE
+                                  }
+                                  renderServers()
+                              }
+                          }
+                      }
+                  }
+                  pool.shutdown()
+              }
+
+              // ---- ключи: вставка, сохранение, проверка ----
+              private fun pasteFromClipboard() {
+                  val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+                  val t = cm.primaryClip?.takeIf { it.itemCount > 0 }
+                      ?.getItemAt(0)?.coerceToText(this)?.toString()
+                  if (t.isNullOrBlank()) {
+                      Toast.makeText(this, "Буфер обмена пуст", Toast.LENGTH_SHORT).show()
+                      return
+                  }
+                  val current = input.text.toString()
+                  val newText = if (current.isBlank()) t.trim() else current.trimEnd() + "\n" + t.trim()
+                  input.setText(newText)
+                  input.setSelection(newText.length)
+                  prefs.edit().putString("input", newText).apply()
+                  Toast.makeText(this, "Вставлено. Нажмите «Сохранить»", Toast.LENGTH_SHORT).show()
+              }
+
+              /** Обновляет список: ключи из поля и все подписки. unhide возвращает скрытые серверы. */
+              private fun refreshAll(
+                  text: String = input.text.toString(),
+                  unhide: Boolean = false
+              ) {
+                  prefs.edit().putString("input", text).apply()
+                  if (unhide) prefs.edit().remove("hidden").apply()
+                  status.text = "Загружаю серверы…"
+                  status.setTextColor(accentLight)
+                  Thread {
+                      syncFromInput(text)
+                      runOnUiThread {
+                          renderAll()
+                          render()
+                          if (servers.isEmpty()) {
+                              Toast.makeText(this, "Серверы не найдены. Нажмите «Проверить».", Toast.LENGTH_LONG).show()
+                          } else {
+                              pingAll()
+                          }
+                      }
+                  }.start()
+              }
+
+              private fun checkKeys() {
+                  val text = input.text.toString()
+                  prefs.edit().putString("input", text).apply()
+                  status.text = "Проверяю…"
+                  status.setTextColor(accentLight)
+                  Thread {
+                      val report = ConfigBuilder.diagnose(text)
+                      runOnUiThread {
+                          render()
+                          AlertDialog.Builder(this, AlertDialog.THEME_DEVICE_DEFAULT_DARK)
+                              .setTitle("Проверка ключей")
+                              .setMessage(report)
+                              .setPositiveButton("OK", null)
+                              .show()
+                      }
+                  }.start()
+              }
+
+              // ---- настройки ----
+              private fun refreshSettings() {
+                  val n = (prefs.getStringSet("bypass_apps", emptySet()) ?: emptySet()).size
+                  appsSub.text = if (n == 0) "Все приложения идут через VPN" else "Напрямую: $n прил."
+                  dnsSub.text = ConfigBuilder.DNS_NAMES[prefs.getInt("dns", 0).coerceIn(0, ConfigBuilder.DNS_NAMES.size - 1)]
+                  directSub.text = directList().let { if (it.isEmpty()) "не задано" else "правил: ${it.size}" }
+              }
+
+              private fun pickDns() {
+                  AlertDialog.Builder(this, AlertDialog.THEME_DEVICE_DEFAULT_DARK)
+                      .setTitle("DNS")
+                      .setSingleChoiceItems(ConfigBuilder.DNS_NAMES.toTypedArray(), prefs.getInt("dns", 0)) { d, which ->
+                          prefs.edit().putInt("dns", which).apply()
+                          refreshSettings()
+                          d.dismiss()
+                      }
+                      .show()
+              }
+
+              private fun pickApps() {
+                  Thread {
+                      val pm = packageManager
+                      val apps = pm.getInstalledApplications(0)
+                          .filter { pm.getLaunchIntentForPackage(it.packageName) != null && it.packageName != packageName }
+                          .map { Pair(it.packageName, pm.getApplicationLabel(it).toString()) }
+                          .sortedBy { it.second.lowercase() }
+                      runOnUiThread {
+                          val chosen = (prefs.getStringSet("bypass_apps", emptySet()) ?: emptySet()).toMutableSet()
+                          val names = apps.map { it.second }.toTypedArray()
+                          val checked = apps.map { chosen.contains(it.first) }.toBooleanArray()
+                          AlertDialog.Builder(this, AlertDialog.THEME_DEVICE_DEFAULT_DARK)
+                              .setTitle("Приложения вне VPN")
+                              .setMultiChoiceItems(names, checked) { _, which, isChecked ->
+                                  if (isChecked) chosen.add(apps[which].first) else chosen.remove(apps[which].first)
+                              }
+                              .setPositiveButton("Сохранить") { _, _ ->
+                                  prefs.edit().putStringSet("bypass_apps", chosen).apply()
+                                  refreshSettings()
+                                  if (VpnState.running) {
+                                      Toast.makeText(this, "Применится при следующем подключении", Toast.LENGTH_SHORT).show()
+                                  }
+                              }
+                              .setNegativeButton("Отмена", null)
+                              .show()
+                      }
+                  }.start()
+              }
+
+              private fun directList(): List<String> =
+                  (prefs.getString("direct", "") ?: "").lines().map { it.trim() }.filter { it.isNotEmpty() }
+
+              private fun pickDirect() {
+                  val edit = EditText(this).apply {
+                      setText(prefs.getString("direct", "") ?: "")
+                      hint = "google.com\n192.168.0.0/16"
+                      minLines = 4
+                      gravity = Gravity.TOP or Gravity.START
+                      typeface = Typeface.MONOSPACE
+                      textSize = 13f
+                      setPadding(dp(20), dp(12), dp(20), dp(12))
+                  }
+                  AlertDialog.Builder(this, AlertDialog.THEME_DEVICE_DEFAULT_DARK)
+                      .setTitle("Напрямую: домены и IP")
+                      .setView(edit)
+                      .setPositiveButton("Сохранить") { _, _ ->
+                          prefs.edit().putString("direct", edit.text.toString().trim()).apply()
+                          refreshSettings()
+                          Toast.makeText(this, "Применится при следующем подключении", Toast.LENGTH_SHORT).show()
+                      }
+                      .setNegativeButton("Отмена", null)
+                      .show()
+              }
+
+              /** Подписки старше 12 часов обновляются в фоне при открытии приложения. */
+              private fun autoRefreshSubs() {
+                  val now = System.currentTimeMillis()
+                  val stale = subs().filter { now - prefs.getLong("st_${it.getString("id")}", 0L) > 12L * 3600 * 1000 }
+                  if (stale.isEmpty()) return
+                  Thread {
+                      for (s in stale) fetchSub(s)
+                      rebuildLinks()
+                      runOnUiThread { renderAll() }
+                  }.start()
+              }
+
+              // ---- подключение ----
+              private fun onButton() {
+                  if (VpnState.running) {
+                      startService(Intent(this, SimpleVpnService::class.java).setAction(SimpleVpnService.ACTION_STOP))
+                      return
+                  }
+                  val text = input.text.toString()
+                  prefs.edit().putString("input", text).apply()
+                  render("Загружаю и разбираю ключи…")
+                  Thread {
+                      syncFromInput(text)
+                      val active = activeLinks(cachedLinks())
+                      val sel = selectedLink().takeIf { it.isNotEmpty() && active.contains(it) }
+                      val dns = ConfigBuilder.DNS_URLS[prefs.getInt("dns", 0).coerceIn(0, ConfigBuilder.DNS_URLS.size - 1)]
+                      val config = ConfigBuilder.build(active, sel, dns, prefs.getBoolean("bypass_lan", true), directList())
+                      runOnUiThread {
+                          renderAll()
+                          if (config == null) {
+                              VpnState.error = "нет рабочих серверов. Нажмите «Проверить». " + ConfigBuilder.lastDebug
+                              render()
+                          } else {
+                              File(filesDir, "config.json").writeText(config)
+                              VpnState.error = null
+                              requestPermissionAndStart()
+                          }
+                      }
+                  }.start()
+              }
+
+              private fun requestPermissionAndStart() {
+                  val prepare = VpnService.prepare(this)
+                  if (prepare != null) startActivityForResult(prepare, REQ_VPN) else startVpn()
+              }
+
+              @Deprecated("Deprecated in Java")
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (requestCode == REQ_VPN && resultCode == RESULT_OK) startVpn() else render()
+              }
+
+              private fun startVpn() {
+                  startService(Intent(this, SimpleVpnService::class.java))
+                  render("Подключаюсь…")
+              }
+
+              companion object {
+                  const val REQ_VPN = 1
+              }
+          }
+          SRC_EOF
+          cat > 'app/src/main/java/com/example/simplevpn/SimpleVpnService.kt' <<'SRC_EOF'
+          package com.example.simplevpn
+
+          import android.content.Intent
+          import android.net.ConnectivityManager
+          import android.net.LinkProperties
+          import android.net.Network
+          import android.net.NetworkCapabilities
+          import android.net.NetworkRequest
+          import android.net.VpnService
+          import android.os.ParcelFileDescriptor
+          import android.system.OsConstants
+          import java.lang.reflect.Proxy
+          import io.nekohasekai.libbox.BoxService
+          import io.nekohasekai.libbox.InterfaceUpdateListener
+          import io.nekohasekai.libbox.Libbox
+          import io.nekohasekai.libbox.NetworkInterfaceIterator
+          import io.nekohasekai.libbox.Notification
+          import io.nekohasekai.libbox.PlatformInterface
+          import io.nekohasekai.libbox.SetupOptions
+          import io.nekohasekai.libbox.TunOptions
+          import io.nekohasekai.libbox.WIFIState
+          import java.io.File
+
+          object VpnState {
+              @Volatile var running = false
+              @Volatile var error: String? = null
+              @Volatile var listener: (() -> Unit)? = null
+              fun notifyChanged() { listener?.invoke() }
+          }
+
+          class SimpleVpnService : VpnService(), PlatformInterface {
+
+              private var box: BoxService? = null
+              private var tun: ParcelFileDescriptor? = null
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  when (intent?.action) {
+                      ACTION_STOP -> stopVpn()
+                      else -> startVpn()
+                  }
+                  return START_NOT_STICKY
+              }
+
+              /** Сообщает экрану приложения и виджету о смене состояния. */
+              private fun notifyState() {
+                  VpnState.notifyChanged()
+                  VpnWidget.refresh(this)
+              }
+
+              private fun startVpn() {
+                  if (box != null) return
+                  Thread {
+                      try {
+                          val config = File(filesDir, "config.json").readText()
+                          Libbox.setup(SetupOptions().apply {
+                              basePath = filesDir.path
+                              workingPath = filesDir.path
+                              tempPath = cacheDir.path
+                          })
+                          val service = Libbox.newService(config, this)
+                          service.start()
+                          box = service
+                          VpnState.error = null
+                          VpnState.running = true
+                          showNotification()
+                      } catch (e: Throwable) {
+                          VpnState.error = e.message ?: e.toString()
+                          VpnState.running = false
+                          stopSelf()
+                      }
+                      notifyState()
+                  }.start()
+              }
+
+              private fun stopVpn() {
+                  Thread {
+                      runCatching { box?.close() }
+                      box = null
+                      runCatching { tun?.close() }
+                      tun = null
+                      VpnState.running = false
+                      notifyState()
+                      stopForeground(true)
+                      stopSelf()
+                  }.start()
+              }
+
+              override fun onDestroy() {
+                  runCatching { box?.close() }
+                  VpnState.running = false
+                  notifyState()
+                  super.onDestroy()
+              }
+
+              override fun onRevoke() = stopVpn()
+
+              // ---- PlatformInterface ----
+
+              override fun openTun(options: TunOptions): Int {
+                  val b = Builder().setSession("Zuno").setMtu(options.mtu)
+                  b.addAddress("172.19.0.1", 30)
+                  b.addRoute("0.0.0.0", 0)
+                  b.addDnsServer(options.dnsServerAddress.value)
+                  // Не пускаем в туннель сам клиент
+                  runCatching { b.addDisallowedApplication(packageName) }
+                  val bypass = getSharedPreferences("vpn", MODE_PRIVATE).getStringSet("bypass_apps", emptySet()) ?: emptySet()
+                  for (pkg in bypass) runCatching { b.addDisallowedApplication(pkg) }
+                  val pfd = b.establish() ?: error("VPN permission not granted")
+                  tun = pfd
+                  return pfd.fd
+              }
+
+              override fun usePlatformAutoDetectInterfaceControl(): Boolean = true
+              override fun autoDetectInterfaceControl(fd: Int) { protect(fd) }
+              override fun writeLog(message: String?) {}
+              override fun useProcFS(): Boolean = android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.Q
+              override fun findConnectionOwner(
+                  ipProtocol: Int, sourceAddress: String?, sourcePort: Int,
+                  destinationAddress: String?, destinationPort: Int
+              ): Int = -1
+              override fun packageNameByUid(uid: Int): String = ""
+              override fun uidByPackageName(packageName: String?): Int = -1
+              // Android 11+ запрещает netlink, поэтому сетевые интерфейсы ядру отдаём мы сами.
+              // Классы libbox создаются через рефлексию, чтобы код не зависел от точной версии API.
+              private val cm by lazy { getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager }
+              private var monitorCallback: ConnectivityManager.NetworkCallback? = null
+              private var ifaceListener: InterfaceUpdateListener? = null
+
+              override fun usePlatformDefaultInterfaceMonitor(): Boolean = true
+
+              /** Сеть, которая является VPN (наш же tun). Её нельзя считать физической. */
+              private fun isVpn(network: Network): Boolean {
+                  val caps = cm.getNetworkCapabilities(network) ?: return true
+                  return caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+              }
+
+              /** Ищем реальную (не VPN) сеть с интернетом: Wi-Fi, LTE или Ethernet. */
+              private fun pickPhysical(): Network? {
+                  val active = cm.activeNetwork
+                  if (active != null && !isVpn(active)) return active
+                  return cm.allNetworks.firstOrNull { n ->
+                      !isVpn(n) && cm.getNetworkCapabilities(n)
+                          ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+                  }
+              }
+
+              override fun startDefaultInterfaceMonitor(listener: InterfaceUpdateListener?) {
+                  ifaceListener = listener
+                  val cb = object : ConnectivityManager.NetworkCallback() {
+                      override fun onAvailable(network: Network) { reportDefault(pickPhysical()) }
+                      override fun onLost(network: Network) { reportDefault(pickPhysical()) }
+                      override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                          reportDefault(pickPhysical())
+                      }
+                      override fun onLinkPropertiesChanged(network: Network, lp: LinkProperties) {
+                          reportDefault(pickPhysical())
+                      }
+                  }
+                  monitorCallback = cb
+                  val req = NetworkRequest.Builder()
+                      .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                      .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
+                      .build()
+                  cm.requestNetwork(req, cb)
+                  reportDefault(pickPhysical())
+              }
+
+              override fun closeDefaultInterfaceMonitor(listener: InterfaceUpdateListener?) {
+                  monitorCallback?.let { runCatching { cm.unregisterNetworkCallback(it) } }
+                  monitorCallback = null
+                  ifaceListener = null
+              }
+
+              private fun reportDefault(network: Network?) {
+                  val l = ifaceListener ?: return
+                  var name = ""
+                  var index = -1
+                  if (network != null) {
+                      name = cm.getLinkProperties(network)?.interfaceName ?: return
+                      index = runCatching { java.net.NetworkInterface.getByName(name).index }.getOrNull() ?: return
+                  }
+                  val m = l.javaClass.methods.firstOrNull { it.name == "updateDefaultInterface" } ?: return
+                  val args = m.parameterTypes.map { t ->
+                      when (t.name) {
+                          "java.lang.String" -> name
+                          "int", "java.lang.Integer" -> index
+                          "long", "java.lang.Long" -> index.toLong()
+                          "boolean", "java.lang.Boolean" -> false
+                          else -> null
+                      }
+                  }.toTypedArray()
+                  runCatching { m.invoke(l, *args) }
+              }
+
+              override fun usePlatformInterfaceGetter(): Boolean = true
+
+              override fun getInterfaces(): NetworkInterfaceIterator {
+                  val result = mutableListOf<Any>()
+                  val javaIfs = runCatching { java.net.NetworkInterface.getNetworkInterfaces().toList() }
+                      .getOrDefault(emptyList())
+                  for (network in cm.allNetworks) {
+                      val lp = cm.getLinkProperties(network) ?: continue
+                      val caps = cm.getNetworkCapabilities(network) ?: continue
+                      val name = lp.interfaceName ?: continue
+                      val ni = javaIfs.find { it.name == name } ?: continue
+                      val type = when {
+                          caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> 0
+                          caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> 1
+                          caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> 2
+                          else -> continue
+                      }
+                      var flags = 0
+                      if (ni.isUp) flags = flags or OsConstants.IFF_UP or OsConstants.IFF_RUNNING
+                      if (ni.isLoopback) flags = flags or OsConstants.IFF_LOOPBACK
+                      if (ni.isPointToPoint) flags = flags or OsConstants.IFF_POINTOPOINT
+                      if (ni.supportsMulticast()) flags = flags or OsConstants.IFF_MULTICAST
+
+                      val box = Class.forName("io.nekohasekai.libbox.NetworkInterface")
+                          .getDeclaredConstructor().newInstance()
+                      setProp(box, "Name", name)
+                      setProp(box, "Index", ni.index)
+                      setProp(box, "MTU", runCatching { ni.mtu }.getOrDefault(1500))
+                      setProp(box, "Flags", flags)
+                      setProp(box, "Type", type)
+                      setProp(box, "Metered", !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED))
+                      setProp(box, "Addresses", listIterator("io.nekohasekai.libbox.StringIterator",
+                          ni.interfaceAddresses.map {
+                              (it.address.hostAddress ?: "").substringBefore('%') + "/" + it.networkPrefixLength
+                          }))
+                      setProp(box, "DNSServer", listIterator("io.nekohasekai.libbox.StringIterator",
+                          lp.dnsServers.mapNotNull { it.hostAddress }))
+                      result.add(box)
+                  }
+                  return listIterator("io.nekohasekai.libbox.NetworkInterfaceIterator", result) as NetworkInterfaceIterator
+              }
+
+              private fun setProp(obj: Any, prop: String, value: Any?) {
+                  val m = obj.javaClass.methods.firstOrNull {
+                      it.name.equals("set$prop", ignoreCase = true) && it.parameterTypes.size == 1
+                  } ?: return
+                  val v: Any? = when (m.parameterTypes[0].name) {
+                      "int", "java.lang.Integer" -> (value as? Number)?.toInt()
+                      "long", "java.lang.Long" -> (value as? Number)?.toLong()
+                      "boolean", "java.lang.Boolean" -> value as? Boolean
+                      "java.lang.String" ->
+                          if (prop == "Type") listOf("wifi", "cellular", "ethernet").getOrElse((value as Int)) { "other" }
+                          else value?.toString()
+                      else -> value
+                  }
+                  runCatching { m.invoke(obj, v) }
+              }
+
+              /** Реализует libbox-итератор (hasNext/next/len) для произвольного списка. */
+              private fun listIterator(interfaceName: String, items: List<Any>): Any {
+                  val cls = Class.forName(interfaceName)
+                  val it = items.iterator()
+                  return Proxy.newProxyInstance(cls.classLoader, arrayOf(cls)) { proxy, m, args ->
+                      when (m.name) {
+                          "hasNext" -> it.hasNext()
+                          "next" -> it.next()
+                          "len" -> if (m.returnType.name == "long") items.size.toLong() else items.size
+                          "hashCode" -> System.identityHashCode(proxy)
+                          "equals" -> proxy === args?.firstOrNull()
+                          "toString" -> "iterator"
+                          else -> null
+                      }
+                  }
+              }
+              override fun underNetworkExtension(): Boolean = false
+              override fun includeAllNetworks(): Boolean = false
+              override fun readWIFIState(): WIFIState? = null
+              override fun clearDNSCache() {}
+              override fun sendNotification(notification: Notification?) {}
+
+              private fun showNotification() {
+                  val chId = "zuno_vpn"
+                  val nm = getSystemService(NOTIFICATION_SERVICE) as android.app.NotificationManager
+                  if (android.os.Build.VERSION.SDK_INT >= 26) {
+                      nm.createNotificationChannel(
+                          android.app.NotificationChannel(chId, "Zuno VPN", android.app.NotificationManager.IMPORTANCE_LOW)
+                      )
+                  }
+                  val openPi = android.app.PendingIntent.getActivity(
+                      this, 0, Intent(this, MainActivity::class.java),
+                      android.app.PendingIntent.FLAG_IMMUTABLE
+                  )
+                  val stopPi = android.app.PendingIntent.getService(
+                      this, 1, Intent(this, SimpleVpnService::class.java).setAction(ACTION_STOP),
+                      android.app.PendingIntent.FLAG_IMMUTABLE
+                  )
+                  val builder = if (android.os.Build.VERSION.SDK_INT >= 26) {
+                      android.app.Notification.Builder(this, chId)
+                  } else {
+                      @Suppress("DEPRECATION")
+                      android.app.Notification.Builder(this)
+                  }
+                  val n = builder
+                      .setContentTitle("Zuno подключён")
+                      .setContentText("VPN работает")
+                      .setSmallIcon(R.mipmap.ic_launcher)
+                      .setContentIntent(openPi)
+                      .setOngoing(true)
+                      .addAction(android.app.Notification.Action.Builder(0, "Отключить", stopPi).build())
+                      .build()
+                  startForeground(1, n)
+              }
+
+              companion object {
+                  const val ACTION_STOP = "com.example.simplevpn.STOP"
+              }
+          }
+          SRC_EOF
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Build libbox.aar from sing-box sources
+        run: |
+          git clone --depth 1 -b "$SING_BOX_VERSION" https://github.com/SagerNet/sing-box.git
+          cd sing-box
+          go install -v github.com/sagernet/gomobile/cmd/gomobile@v0.1.4
+          go install -v github.com/sagernet/gomobile/cmd/gobind@v0.1.4
+          export PATH="$PATH:$(go env GOPATH)/bin"
+          export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME}"
+          gomobile init
+          go run ./cmd/internal/build_libbox -target android
+          mkdir -p "$GITHUB_WORKSPACE/app/libs"
+          cp libbox.aar "$GITHUB_WORKSPACE/app/libs/libbox.aar"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Build APK
+        run: gradle assembleRelease --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SimpleVpn-apk
+          path: app/build/outputs/apk/release/*.apk
